@@ -72,6 +72,10 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE }}
+          # Disable metadata-action's automatic "latest" on semver/tag builds;
+          # latest is added explicitly below only for main.
+          flavor: |
+            latest=false
           tags: |
             type=ref,event=branch
             type=ref,event=tag
