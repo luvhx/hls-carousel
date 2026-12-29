@@ -1,0 +1,252 @@
+import { spawn, spawnSync } from 'node:child_process';
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { CatalogStore } from '../src/catalog.js';
+import { loadConfig } from '../src/config.js';
+import { OpenListClient } from '../src/openlist.js';
+import { LinkResolver, createServer } from '../src/server.js';
+import { startMockOpenList } from './helpers/mock-openlist.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
+const quietLogger = { info() {}, warn() {}, error() {} };
+
+function ffmpegAvailable() {
+  const result = spawnSync(FFMPEG, ['-version'], { encoding: 'utf8' });
+  return !result.error && result.status === 0;
+}
+
+function generateTestVideo(filePath, frequency) {
+  const result = spawnSync(FFMPEG, [
+    '-hide_banner',
+    '-loglevel', 'error',
+    '-y',
+    '-f', 'lavfi',
+    '-i', 'testsrc2=size=320x240:rate=25:duration=4',
+    '-f', 'lavfi',
+    '-i', `sine=frequency=${frequency}:sample_rate=44100:duration=4`,
+    '-c:v', 'libx264',
+    '-preset', 'ultrafast',
+    '-pix_fmt', 'yuv420p',
+    '-g', '25',
+    '-keyint_min', '25',
+    '-sc_threshold', '0',
+    '-c:a', 'aac',
+    '-b:a', '64k',
+    '-shortest',
+    filePath,
+  ], { encoding: 'utf8', timeout: 60_000 });
+  assert.equal(result.status, 0, `failed to generate test video:\n${result.stderr}`);
+}
+
+function runCommand(command, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      ...(options.cwd ? { cwd: options.cwd } : {}),
+      ...(options.env ? { env: options.env } : {}),
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = options.timeout
+      ? setTimeout(() => child.kill('SIGKILL'), options.timeout)
+      : null;
+    child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (timer) clearTimeout(timer);
+      resolve({ status: code, stdout, stderr });
+    });
+  });
+}
+
+async function listen(server) {
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+async function closeServer(server) {
+  await new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections?.();
+  });
+}
+
+test('ingest -> dynamic live playlist -> 302 direct playback (openlist + redirect)', {
+  timeout: 180_000,
+}, async (t) => {
+  if (!ffmpegAvailable()) {
+    t.skip('ffmpeg is not available; set FFMPEG_PATH or install ffmpeg');
+    return;
+  }
+
+  const workDir = await mkdtemp(path.join(os.tmpdir(), 'olhls-e2e-'));
+  const mediaDir = path.join(workDir, 'media');
+  const catalogPath = path.join(workDir, 'catalog.json');
+  await mkdir(mediaDir, { recursive: true });
+
+  const mock = await startMockOpenList({ token: 'test-token' });
+  t.after(async () => {
+    await mock.close();
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  generateTestVideo(path.join(mediaDir, '01-first.mp4'), 440);
+  generateTestVideo(path.join(mediaDir, '02-second.mp4'), 880);
+
+  const epoch = new Date(Date.now() - 3_600_000).toISOString();
+  const ingest = await runCommand(process.execPath, [
+    path.join(ROOT, 'src/ingest.js'),
+    '--input', mediaDir,
+    '--dest', '/hls/e2e',
+    '--catalog', catalogPath,
+    '--hls-time', '2',
+    '--epoch', epoch,
+    '--concurrency', '2',
+  ], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      OPENLIST_URL: mock.url,
+      OPENLIST_TOKEN: mock.token,
+      OPENLIST_USERNAME: '',
+      OPENLIST_PASSWORD: '',
+      OPENLIST_PUBLIC_BASE: mock.url,
+      FFMPEG_PATH: FFMPEG,
+    },
+    timeout: 120_000,
+  });
+  assert.equal(ingest.status, 0, `ingest failed\nstdout:\n${ingest.stdout}\nstderr:\n${ingest.stderr}`);
+  assert.equal(mock.stats.uploads > 0, true);
+
+  const catalog = JSON.parse(await readFile(catalogPath, 'utf8'));
+  assert.equal(catalog.segments.length >= 2, true);
+  assert.equal(catalog.epoch, epoch);
+  assert.equal(catalog.segments.every((segment) => segment.path.startsWith('/hls/e2e/')), true);
+  assert.equal(catalog.segments.every((segment) => mock.files.has(segment.path)), true);
+
+  // ── direct mode: playlist points at OpenList /d/, which 302s to the CDN ─────
+  const directConfig = loadConfig({
+    PORT: '0',
+    CATALOG_PATH: catalogPath,
+    SEGMENT_MODE: 'openlist',
+    OPENLIST_PUBLIC_BASE: mock.url,
+    HLS_WINDOW: '3',
+  });
+  const directServer = createServer({
+    config: directConfig,
+    catalogStore: new CatalogStore(catalogPath),
+    logger: quietLogger,
+  });
+  const directUrl = await listen(directServer);
+  t.after(() => closeServer(directServer));
+
+  const playlistResponse = await fetch(`${directUrl}/live.m3u8`);
+  assert.equal(playlistResponse.status, 200);
+  assert.match(playlistResponse.headers.get('content-type') ?? '', /mpegurl/i);
+  const playlist = await playlistResponse.text();
+  assert.match(playlist, /^#EXTM3U/);
+  assert.doesNotMatch(playlist, /#EXT-X-ENDLIST/);
+  const segmentUris = playlist.split('\n').filter((line) => line && !line.startsWith('#'));
+  assert.equal(segmentUris.length >= 1, true);
+  assert.equal(segmentUris.every((uri) => uri.startsWith(`${mock.url}/d/hls/e2e/`)), true);
+
+  const redirectResponse = await fetch(segmentUris[0], { redirect: 'manual' });
+  assert.equal(redirectResponse.status, 302);
+  assert.match(redirectResponse.headers.get('location') ?? '', /\/blob\//);
+  assert.equal(mock.stats.dRequests, 1);
+  const blobResponse = await fetch(redirectResponse.headers.get('location'));
+  assert.equal(blobResponse.status, 200);
+  const blob = Buffer.from(await blobResponse.arrayBuffer());
+  assert.equal(blob[0], 0x47, 'segment should be an MPEG-TS packet');
+
+  const healthResponse = await fetch(`${directUrl}/healthz`);
+  assert.equal(healthResponse.status, 200);
+  const health = await healthResponse.json();
+  assert.equal(health.ok, true);
+  assert.equal(health.mode, 'openlist');
+  assert.equal(health.channelName, 'OpenList Live');
+
+  const nowResponse = await fetch(`${directUrl}/api/now`);
+  assert.equal(nowResponse.status, 200);
+  const now = await nowResponse.json();
+  assert.equal(now.ok, true);
+  assert.equal(now.segment.offsetSeconds < now.segment.durationSeconds, true);
+
+  // Let ffmpeg itself load the live playlist, follow per-segment 302s and
+  // decode MPEG-TS. This is the closest available equivalent to VLC in CI.
+  const playback = await runCommand(FFMPEG, [
+    '-hide_banner',
+    '-loglevel', 'error',
+    '-i', `${directUrl}/live.m3u8`,
+    '-t', '3',
+    '-f', 'null',
+    '-',
+  ], { timeout: 60_000 });
+  assert.equal(playback.status, 0, `ffmpeg HLS playback failed:\n${playback.stderr}`);
+
+  // ── redirect mode: channel resolves the 115 link per UA and caches it ──────
+  const client = new OpenListClient({
+    baseUrl: mock.url,
+    token: mock.token,
+    userAgent: 'e2e-test',
+  });
+  const resolver = new LinkResolver({ client, ttlMs: 60_000 });
+  const redirectConfig = loadConfig({
+    PORT: '0',
+    CATALOG_PATH: catalogPath,
+    SEGMENT_MODE: 'redirect',
+    OPENLIST_URL: mock.url,
+    OPENLIST_TOKEN: mock.token,
+    HLS_WINDOW: '3',
+  });
+  const redirectServer = createServer({
+    config: redirectConfig,
+    catalogStore: new CatalogStore(catalogPath),
+    resolver,
+    logger: quietLogger,
+  });
+  const redirectUrl = await listen(redirectServer);
+  t.after(() => closeServer(redirectServer));
+
+  const redirectPlaylistResponse = await fetch(`${redirectUrl}/live.m3u8`);
+  assert.equal(redirectPlaylistResponse.status, 200);
+  const redirectPlaylist = await redirectPlaylistResponse.text();
+  const relativeUris = redirectPlaylist.split('\n').filter((line) => line && !line.startsWith('#'));
+  assert.equal(relativeUris.length >= 1, true);
+  assert.equal(relativeUris.every((uri) => uri.startsWith('s/')), true);
+  const segmentUrl = new URL(relativeUris[0], `${redirectUrl}/live.m3u8`).toString();
+
+  const before = mock.stats.gets;
+  const first = await fetch(segmentUrl, { redirect: 'manual' });
+  assert.equal(first.status, 302);
+  assert.match(first.headers.get('location') ?? '', /\/blob\//);
+  assert.equal(mock.stats.gets, before + 1);
+
+  const second = await fetch(segmentUrl, { redirect: 'manual' });
+  assert.equal(second.status, 302);
+  assert.equal(mock.stats.gets, before + 1, 'same UA should reuse the cached 115 link');
+
+  const resolvedBlob = await fetch(second.headers.get('location'));
+  assert.equal(resolvedBlob.status, 200);
+  const resolvedA = Buffer.from(await resolvedBlob.arrayBuffer());
+  assert.equal(resolvedA[0], 0x47);
+
+  const redirectPlayback = await runCommand(FFMPEG, [
+    '-hide_banner',
+    '-loglevel', 'error',
+    '-i', `${redirectUrl}/live.m3u8`,
+    '-t', '2',
+    '-f', 'null',
+    '-',
+  ], { timeout: 60_000 });
+  assert.equal(redirectPlayback.status, 0, `ffmpeg HLS playback (redirect mode) failed:\n${redirectPlayback.stderr}`);
+});

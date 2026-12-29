@@ -1,0 +1,27 @@
+{
+  "name": "openlist-hls-carousel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "OpenList/115 直链伪直播：把视频预处理成 HLS 分片，动态生成 live m3u8，VLC 单地址轮播，媒体流量直连 115",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "ingest": "node src/ingest.js",
+    "test": "node --test test/*.test.js",
+    "test:e2e": "node test/e2e.test.js"
+  },
+  "keywords": [
+    "115",
+    "openlist",
+    "alist",
+    "hls",
+    "iptv",
+    "vlc",
+    "carousel",
+    "docker"
+  ],
+  "license": "MIT"
+}

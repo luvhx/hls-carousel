@@ -1,0 +1,66 @@
+# OpenList HLS 轮播频道
+#
+#   1) cp .env.example .env  →  填 OpenList 地址、Token、对外地址
+#   2) 放入/选择源视频，运行 ingest 生成 HLS 分片并上传到 115
+#   3) docker compose up -d
+#   4) VLC 打开 http://<host>:8080/live.m3u8
+#
+# 媒体播放时，m3u8 里的分片 URL 指向 OpenList /d/，由 OpenList 302 到 115；
+# 本服务只返回 playlists（几分钟才会请求一次）。
+
+name: openlist-hls-carousel
+
+services:
+  channel:
+    image: ${IMAGE:-ghcr.io/luvhx/openlist-hls-carousel:latest}
+    container_name: openlist-hls-carousel
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+      PORT: "8080"
+      CATALOG_PATH: "/data/catalog.json"
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # 预处理工具，不随 compose up 启动：
+  #   docker compose --profile tools run --rm ingest
+  #   docker compose --profile tools run --rm ingest --openlist-input /115/videos
+  ingest:
+    image: ${IMAGE:-ghcr.io/luvhx/openlist-hls-carousel:latest}
+    profiles: ["tools"]
+    init: true
+    env_file: .env
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+      CATALOG_PATH: "/data/catalog.json"
+    volumes:
+      - ./data:/data
+      - ./media:/media:ro
+    entrypoint: ["node", "src/ingest.js"]
+    # 覆盖镜像默认 CMD，避免把 "node src/index.js" 当作 ingest 的参数；
+    # docker compose run ... ingest <参数> 时，这些参数会替换空 command。
+    command: []
+    restart: "no"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,16 @@
+.env
+node_modules/
+npm-debug.log*
+
+# runtime data
+data/*
+!data/.gitkeep
+
+# local source media
+media/*
+!media/.gitkeep
+
+# temporary artefacts
+*.tmp
+*.log
+.DS_Store
