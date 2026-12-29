@@ -217,7 +217,13 @@ export class OpenListClient {
     if (!data?.raw_url) {
       throw new OpenListError(`OpenList returned no raw_url for ${path}`);
     }
-    return data.raw_url;
+    try {
+      return new URL(data.raw_url, `${this.baseUrl}/`).toString();
+    } catch (error) {
+      throw new OpenListError(`OpenList returned an invalid raw_url for ${path}: ${data.raw_url}`, {
+        cause: error,
+      });
+    }
   }
 
   async mkdir(path) {

@@ -250,3 +250,60 @@ test('ingest -> dynamic live playlist -> 302 direct playback (openlist + redirec
   ], { timeout: 60_000 });
   assert.equal(redirectPlayback.status, 0, `ffmpeg HLS playback (redirect mode) failed:\n${redirectPlayback.stderr}`);
 });
+
+test('ingest can read sources from OpenList and skips its own output subtree', {
+  timeout: 120_000,
+}, async (t) => {
+  if (!ffmpegAvailable()) {
+    t.skip('ffmpeg is not available; set FFMPEG_PATH or install ffmpeg');
+    return;
+  }
+
+  const workDir = await mkdtemp(path.join(os.tmpdir(), 'olhls-openlist-input-'));
+  const sourceFile = path.join(workDir, 'movie.mp4');
+  const catalogPath = path.join(workDir, 'catalog.json');
+  t.after(() => rm(workDir, { recursive: true, force: true }));
+
+  generateTestVideo(sourceFile, 660);
+  const sourceBuffer = await readFile(sourceFile);
+
+  const mock = await startMockOpenList({ token: 'source-token' });
+  t.after(() => mock.close());
+  mock.files.set('/source/movie.mp4', sourceBuffer);
+  // A stale HLS segment in the output subtree must not be picked up as a source.
+  mock.files.set('/source/hls/channel/old/seg_00000.ts', Buffer.from('old segment'));
+  for (const dir of ['/source', '/source/hls', '/source/hls/channel', '/source/hls/channel/old']) {
+    mock.dirs.add(dir);
+  }
+
+  const ingest = await runCommand(process.execPath, [
+    path.join(ROOT, 'src/ingest.js'),
+    '--openlist-input', '/source',
+    '--dest', '/source/hls/channel',
+    '--catalog', catalogPath,
+    '--hls-time', '2',
+    '--concurrency', '2',
+  ], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      OPENLIST_URL: mock.url,
+      OPENLIST_TOKEN: mock.token,
+      OPENLIST_USERNAME: '',
+      OPENLIST_PASSWORD: '',
+      FFMPEG_PATH: FFMPEG,
+    },
+    timeout: 90_000,
+  });
+  assert.equal(ingest.status, 0, `ingest failed\nstdout:\n${ingest.stdout}\nstderr:\n${ingest.stderr}`);
+  assert.equal(mock.stats.gets > 0, true);
+  assert.equal(mock.stats.listRequests > 0, true);
+
+  const catalog = JSON.parse(await readFile(catalogPath, 'utf8'));
+  assert.equal(catalog.segments.length > 0, true);
+  assert.equal(catalog.segments.every((segment) => segment.path.startsWith('/source/hls/channel/')), true);
+  assert.equal(catalog.segments.every((segment) => segment.title === 'movie'), true);
+  assert.equal(new Set(catalog.segments.map((segment) => segment.video)).size, 1);
+  assert.equal(catalog.segments.every((segment) => mock.files.has(segment.path)), true);
+  assert.equal(mock.files.get('/source/hls/channel/old/seg_00000.ts').toString(), 'old segment');
+});

@@ -354,8 +354,16 @@ async function main() {
 
   let videos;
   if (openlistInput) {
+    const sourceRoot = normalizeOpenListPath(openlistInput);
+    if (sourceRoot === dest) {
+      throw new Error('INGEST_DEST 不能与 OpenList 源目录相同；请把源目录和 HLS 输出目录分开');
+    }
+    // Only exclude the output tree when it sits inside the source tree. If the
+    // source itself lives under the output directory (e.g. .../originals), it
+    // must not be filtered out.
+    const excludeDest = dest.startsWith(`${sourceRoot}/`) ? dest : null;
     logger.info(`扫描 OpenList 目录：${openlistInput}`);
-    videos = await collectOpenListVideos(client, openlistInput, { excludePath: dest });
+    videos = await collectOpenListVideos(client, openlistInput, { excludePath: excludeDest });
   } else {
     logger.info(`扫描本地目录：${path.resolve(inputPath)}`);
     videos = await collectLocalVideos(inputPath);
