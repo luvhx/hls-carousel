@@ -57,6 +57,9 @@ VLC、Kodi、IPTV 等播放器只打开一个 `live.m3u8`；所有观众按服�
 如果使用需要签名的存储（S3 预签名、WebDAV 鉴权等），优先保证分片可以被稳定访问；否则请使用平台自己的
 公开 bucket/公共分享，或使用 OpenList `redirect` 模式。
 
+本项目不内置所有平台的鉴权 resolver：内置的 redirect 换链目前针对 OpenList。其他平台的鉴权请通过
+公开分享/CDN 签名/反向代理，或把分片放到公开可读的 URL 后再交给 channel。
+
 ### 2. 配置
 
 ```bash
