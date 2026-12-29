@@ -140,7 +140,7 @@ docker compose --profile tools run --rm ingest \
 docker compose up -d
 ```
 
-镜像：`ghcr.io/luvhx/hls-carousel:latest`（amd64/arm64，公开可拉取）。
+镜像：`ghcr.io/luvhx/hls-carousel:latest`（公开可拉取，支持多架构，详见下文）。
 
 想本地构建：
 
@@ -162,6 +162,36 @@ vlc http://<宿主机>:8080/live.m3u8
 ```bash
 ffmpeg -hide_banner -i http://<宿主机>:8080/live.m3u8 -t 10 -f null -
 ```
+
+## 预构建镜像
+
+每次 main 分支构建都会由 GitHub Actions 推送多架构镜像到公开 GHCR，无需本地安装 Docker 构建：
+
+| 平台 | 说明 |
+| --- | --- |
+| `linux/amd64` | x86_64 服务器/虚拟机 |
+| `linux/arm64` | 64 位 ARM NAS、树莓派 4/5、Apple Silicon Docker |
+| `linux/arm/v7` | 32 位 ARM（部分老 NAS、树莓派 3） |
+
+```bash
+docker pull ghcr.io/luvhx/hls-carousel:latest
+
+# 查看实际包含的架构
+docker buildx imagetools inspect ghcr.io/luvhx/hls-carousel:latest
+```
+
+标签规则：
+
+| 标签 | 含义 |
+| --- | --- |
+| `latest` | main 分支最新构建 |
+| `main` | main 分支构建 |
+| `sha-<短 SHA>` | 特定提交 |
+| `v2.0.0` / `2.0.0` / `2.0` | 版本标签（由 tag 构建产生） |
+
+镜像包地址：[github.com/users/luvhx/packages/container/package/hls-carousel](https://github.com/users/luvhx/packages/container/package/hls-carousel)。
+
+`docker-compose.yml` 默认使用 `latest`；想固定版本可设置 `IMAGE=ghcr.io/luvhx/hls-carousel:2.0.0`。
 
 ## 三种典型接法
 
