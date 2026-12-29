@@ -27,7 +27,7 @@ export function loadConfig(env = process.env) {
     throw new ConfigError('SEGMENT_MODE must be "direct" or "redirect"');
   }
 
-  const port = parseIntEnv(env.PORT, 8080);
+  const port = parseIntEnv(env.PORT, 7811);
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new ConfigError('PORT must be an integer between 0 and 65535');
   }

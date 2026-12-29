@@ -13,7 +13,7 @@ LABEL org.opencontainers.image.title="hls-carousel" \
 
 ENV NODE_ENV=production \
     TZ=Asia/Shanghai \
-    PORT=8080 \
+    PORT=7811 \
     CATALOG_PATH=/data/catalog.json
 
 # tini 负责信号处理；ffmpeg 供 ingest 使用（媒体播放本身不经过容器）
@@ -24,11 +24,11 @@ WORKDIR /app
 COPY package.json ./
 COPY src ./src
 
-EXPOSE 8080
+EXPOSE 7811
 VOLUME ["/data"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||8080)+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||7811)+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
 ENTRYPOINT ["/sbin/tini", "--"]
 CMD ["node", "src/index.js"]

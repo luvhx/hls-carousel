@@ -153,14 +153,14 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml --profile tools
 ### 5. 用 VLC 播放
 
 ```bash
-vlc http://<宿主机>:8080/live.m3u8
+vlc http://<宿主机>:7811/live.m3u8
 ```
 
-也可以打开 `http://<宿主机>:8080/` 查看当前节目、分片序号和可复制的频道地址。
+也可以打开 `http://<宿主机>:7811/` 查看当前节目、分片序号和可复制的频道地址。
 用 ffmpeg 快速验证：
 
 ```bash
-ffmpeg -hide_banner -i http://<宿主机>:8080/live.m3u8 -t 10 -f null -
+ffmpeg -hide_banner -i http://<宿主机>:7811/live.m3u8 -t 10 -f null -
 ```
 
 ## 预构建镜像
@@ -187,7 +187,7 @@ docker buildx imagetools inspect ghcr.io/luvhx/hls-carousel:latest
 | `latest` | main 分支最新构建 |
 | `main` | main 分支构建 |
 | `sha-<短 SHA>` | 特定提交 |
-| `v2.0.0` / `2.0.0` / `2.0` | 版本标签（由 tag 构建产生） |
+| `v2.x.y` / `2.x.y` / `2.x` | 版本标签（由 tag 构建产生，当前为 `v2.0.1` / `2.0.1` / `2.0`） |
 
 镜像包地址：[github.com/users/luvhx/packages/container/package/hls-carousel](https://github.com/users/luvhx/packages/container/package/hls-carousel)。
 
@@ -303,7 +303,7 @@ OPENLIST_TOKEN=...
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `APP_PORT` | `8080` | 宿主机端口 |
+| `APP_PORT` | `7811` | 宿主机端口 |
 | `TZ` | `Asia/Shanghai` | 容器时区 |
 | `IMAGE` | `ghcr.io/luvhx/hls-carousel:latest` | 镜像地址 |
 | `CATALOG_PATH` | `/data/catalog.json` | catalog 位置（容器内） |
@@ -341,7 +341,7 @@ OPENLIST_TOKEN=...
   所以 VLC 默认 UA 通常可用。若 403，给 VLC 指定与 OpenList 获取直链时一致的 UA：
 
   ```bash
-  vlc --http-user-agent='与OpenList一致的UA' http://<host>:8080/live.m3u8
+  vlc --http-user-agent='与OpenList一致的UA' http://<host>:7811/live.m3u8
   ```
 
   也可以先用 curl 验证：
@@ -410,13 +410,13 @@ OPENLIST_TOKEN=...
 
 ```caddy
 carousel.example.com {
-    reverse_proxy 127.0.0.1:8080
+    reverse_proxy 127.0.0.1:7811
 }
 ```
 
 ```nginx
 location / {
-    proxy_pass http://127.0.0.1:8080;
+    proxy_pass http://127.0.0.1:7811;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;

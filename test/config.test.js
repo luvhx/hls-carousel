@@ -6,7 +6,7 @@ test('direct mode is the default and needs no URL configuration', () => {
   const config = loadConfig({});
   assert.equal(config.mode, 'direct');
   assert.equal(config.segmentUrlTemplate, null);
-  assert.equal(config.port, 8080);
+  assert.equal(config.port, 7811);
   assert.equal(config.window, 3);
   assert.equal(config.catalogPath, '/data/catalog.json');
   assert.equal(config.linkTtlMs, 300_000);
