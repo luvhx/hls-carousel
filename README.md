@@ -187,7 +187,7 @@ docker buildx imagetools inspect ghcr.io/luvhx/hls-carousel:latest
 | `latest` | main 分支最新构建 |
 | `main` | main 分支构建 |
 | `sha-<短 SHA>` | 特定提交 |
-| `v2.x.y` / `2.x.y` / `2.x` | 版本标签（由 tag 构建产生，当前为 `v2.0.1` / `2.0.1` / `2.0`） |
+| `v2.x.y` / `2.x.y` / `2.x` | 版本标签（由 tag 构建产生，当前为 `v2.0.2` / `2.0.2` / `2.0`） |
 
 镜像包地址：[github.com/users/luvhx/packages/container/package/hls-carousel](https://github.com/users/luvhx/packages/container/package/hls-carousel)。
 
@@ -357,6 +357,16 @@ OPENLIST_TOKEN=...
   纯 302 链路无法把 Cookie 带到 115 CDN；如果你的环境返回 `f=3`，需要让 OpenList 代理播放，或使用返回 `f=1` 的接口。
 - **链接过期**：115 直链带 `t`（过期时间）参数；redirect 模式已识别并在到期前 60 秒停止缓存。
   direct 模式每个分片请求都会重新 302，通常无需担心长链接过期。
+- **上传偶发报错 `OpenList upload failed with code 500: runtime error: slice bounds out of range [:N] with capacity 144`**：
+  这是 OpenList 的 115 Cloud 驱动（`115driver v1.3.5` 的 ec115 解密）已知问题：115 偶发返回 144 字节短响应，
+  驱动解密时 panic。参考 [OpenList #3229](https://github.com/OpenListTeam/OpenList/issues/3229)、
+  [#3230](https://github.com/OpenListTeam/OpenList/issues/3230)、
+  [#3231](https://github.com/OpenListTeam/OpenList/issues/3231) 和
+  [115driver #104](https://github.com/SheltonZhu/115driver/issues/104)、
+  [PR #105](https://github.com/SheltonZhu/115driver/pull/105)。
+  `hls-carousel` v2.0.2 起会对这类 `code=500` 响应自动重试（指数退避）；如果仍频繁失败，
+  请把 `INGEST_CONCURRENCY` 设为 1~2，并更新到包含 115driver #105 修复的 OpenList 构建
+  （OpenList v4.2.10 使用的仍是 v1.3.5），或改用 115 Open 驱动。
 - 以上 UA / `f` / Cookie 说明仅针对 115；其他存储按该平台自己的直链规则处理。
 
 ## 播放与同步说明

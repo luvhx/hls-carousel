@@ -43,6 +43,39 @@ function successData(parsed, context, status) {
   return parsed.data;
 }
 
+function isRetryableOpenListError(error) {
+  if (!(error instanceof OpenListError)) return true;
+  const status = Number(error.status);
+  if (!Number.isFinite(status) || status >= 500 || status === 429 || status === 401) {
+    return true;
+  }
+  const code = Number(error.body?.code);
+  return Number.isFinite(code) && (code >= 500 || code === 429 || code === 401);
+}
+
+function is115ShortResponsePanic(error) {
+  const message = String(error?.message ?? '');
+  return message.includes('slice bounds out of range') && message.includes('capacity 144');
+}
+
+function isRetryableReadError(error) {
+  if (is115ShortResponsePanic(error)) return true;
+  if (!(error instanceof OpenListError)) return true;
+  const status = Number(error.status);
+  if (!Number.isFinite(status) || status >= 500 || status === 429) return true;
+  const code = Number(error.body?.code);
+  return Number.isFinite(code) && code === 429;
+}
+
+function addUploadHint(error) {
+  if (!is115ShortResponsePanic(error)) return error;
+  return new OpenListError(
+    `${error.message} | 115 Cloud/OpenList known bug: short 144-byte response from 115 upload init; `
+    + 'retry, lower INGEST_CONCURRENCY, or update OpenList/115driver',
+    { status: error.status, body: error.body, cause: error },
+  );
+}
+
 /**
  * Minimal OpenList/AList API client.
  *
@@ -173,15 +206,29 @@ export class OpenListClient {
 
   async requestJson(apiPath, options = {}) {
     const context = `${options.method ?? 'GET'} ${apiPath}`;
-    const response = await this.request(apiPath, options);
-    const parsed = parseJsonText(await response.text(), context);
-    if (!response.ok) {
-      throw new OpenListError(
-        `${context} failed (HTTP ${response.status}): ${parsed?.message ?? 'unknown error'}`,
-        { status: response.status, body: parsed },
-      );
+    const maxAttempts = 3;
+    let lastError;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const response = await this.request(apiPath, options);
+        const parsed = parseJsonText(await response.text(), context);
+        if (!response.ok) {
+          throw new OpenListError(
+            `${context} failed (HTTP ${response.status}): ${parsed?.message ?? 'unknown error'}`,
+            { status: response.status, body: parsed },
+          );
+        }
+        return successData(parsed, context, response.status);
+      } catch (error) {
+        lastError = error;
+        if (attempt < maxAttempts && isRetryableReadError(error)) {
+          await sleep(300 * 2 ** (attempt - 1));
+          continue;
+        }
+        throw error;
+      }
     }
-    return successData(parsed, context, response.status);
+    throw lastError;
   }
 
   async list(path) {
@@ -259,7 +306,10 @@ export class OpenListClient {
    * Upload one local file through OpenList's /api/fs/put endpoint.
    * The file ends up on the storage mounted behind OpenList.
    */
-  async uploadFile(localPath, openListPath, { maxAttempts = 3 } = {}) {
+  async uploadFile(localPath, openListPath, {
+    maxAttempts = 5,
+    retryBaseDelayMs = 1000,
+  } = {}) {
     const filePath = normalizeOpenListPath(openListPath);
     const body = await readFile(localPath);
     let lastError;
@@ -301,15 +351,16 @@ export class OpenListClient {
         return;
       } catch (error) {
         lastError = error;
-        if (attempt < maxAttempts && (error.status === undefined || error.status >= 500 || error.status === 429 || error.status === 401)) {
-          await sleep(attempt * 1000);
+        if (attempt < maxAttempts && isRetryableOpenListError(error)) {
+          const delay = Math.min(30_000, retryBaseDelayMs * 2 ** (attempt - 1));
+          if (delay > 0) await sleep(delay);
           continue;
         }
-        throw error;
+        throw addUploadHint(error);
       }
     }
 
-    throw lastError;
+    throw addUploadHint(lastError);
   }
 
   /**
