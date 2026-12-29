@@ -1,7 +1,11 @@
 import http from 'node:http';
 import { CatalogUnavailableError } from './catalog.js';
 import { buildLivePlaylist, describeNow } from './schedule.js';
-import { VERSION, encodePathForUrl, escapeHtml } from './util.js';
+import {
+  VERSION,
+  applySegmentUrlTemplate,
+  escapeHtml,
+} from './util.js';
 
 const PLAYLIST_PATHS = new Set(['/live.m3u8', '/index.m3u8', '/channel.m3u8']);
 
@@ -46,11 +50,12 @@ function linkExpiryMs(urlString) {
 }
 
 /**
- * Resolves an OpenList path to a short-lived 115 CDN URL.
+ * Resolves an OpenList/AList path to a short-lived upstream/CDN URL.
  *
  * Redirect mode uses this so OpenList's signing/password protection can stay on
- * and so links can be cached per (path, User-Agent). The 115 link is bound to the
- * UA that requested it, hence the cache key includes the player's UA.
+ * and so links can be cached per (path, User-Agent). Some upstream links (e.g.
+ * 115) are bound to the UA that requested them, hence the cache key includes
+ * the player's UA.
  */
 export class LinkResolver {
   constructor({ client, ttlMs = 300_000, maxEntries = 5_000, logger }) {
@@ -143,7 +148,7 @@ function publicOrigin(req) {
 }
 
 function htmlPage(catalog, context, config, nowMs) {
-  const title = escapeHtml(catalog?.channelName ?? 'OpenList HLS Carousel');
+  const title = escapeHtml(catalog?.channelName ?? 'HLS Carousel');
   let body = '';
   if (catalog) {
     const now = describeNow(catalog, nowMs);
@@ -186,12 +191,12 @@ function htmlPage(catalog, context, config, nowMs) {
 <body>
   <main>
     <h1>${title}</h1>
-    <p class="muted">OpenList HLS 轮播频道 · v${VERSION} · ${escapeHtml(config.mode)} 模式</p>
+    <p class="muted">HLS Carousel · v${VERSION} · ${escapeHtml(config.mode)} 模式</p>
     ${body}
     <p>用 VLC / Kodi / IPTV 播放器打开：</p>
     <pre>${escapeHtml(playlistUrl)}</pre>
     <p class="muted">例如：<code>vlc ${escapeHtml(playlistUrl)}</code></p>
-    <p class="muted">视频分片由 OpenList 302 到 115，媒体字节不经过本服务。</p>
+    <p class="muted">视频分片由存储/直链提供，媒体字节不经过本服务。</p>
   </main>
 </body>
 </html>`;
@@ -234,15 +239,39 @@ export function createServer({ config, catalogStore, resolver, logger, now = () 
           throw error;
         }
 
+        if (config.mode === 'redirect' && catalog.segments.some((segment) => !segment.path)) {
+          sendText(res, 500, 'redirect mode requires every segment to have a path\n', {
+            'Cache-Control': 'no-store',
+          }, method);
+          return;
+        }
+
         const segmentUrl = (segment) => {
           if (config.mode === 'redirect') return `s/${segment.id}.ts`;
-          return `${config.openlistPublicBase}/d${encodePathForUrl(segment.path)}`;
+          if (config.segmentUrlTemplate && segment.path) {
+            return applySegmentUrlTemplate(config.segmentUrlTemplate, segment.path);
+          }
+          if (segment.url) return segment.url;
+          throw new Error(
+            'cannot build segment URL: set SEGMENT_PUBLIC_BASE/SEGMENT_URL_TEMPLATE '
+            + 'or add "url" fields to catalog segments',
+          );
         };
-        const playlist = buildLivePlaylist(catalog, now(), {
-          window: config.window,
-          segmentUrl,
-          includeProgramDateTime: config.includeProgramDateTime,
-        });
+
+        let playlist;
+        try {
+          playlist = buildLivePlaylist(catalog, now(), {
+            window: config.window,
+            segmentUrl,
+            includeProgramDateTime: config.includeProgramDateTime,
+          });
+        } catch (error) {
+          logger?.error(`cannot build playlist: ${error.message}`);
+          sendText(res, 500, `cannot build playlist: ${error.message}\n`, {
+            'Cache-Control': 'no-store',
+          }, method);
+          return;
+        }
         sendText(res, 200, playlist, {
           'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
           'Cache-Control': 'no-cache, no-store, must-revalidate',
@@ -290,6 +319,9 @@ export function createServer({ config, catalogStore, resolver, logger, now = () 
           ok: true,
           version: VERSION,
           mode: config.mode,
+          segmentUrlSource: config.mode === 'redirect'
+            ? 'openlist-redirect'
+            : (config.segmentUrlTemplate ? 'url-template' : 'catalog-url'),
           channelName: catalog.channelName,
           segments: catalog.segments.length,
           totalSeconds: Number((catalog.totalMs / 1000).toFixed(3)),
@@ -357,7 +389,7 @@ export function createServer({ config, catalogStore, resolver, logger, now = () 
           res.end();
         } catch (error) {
           logger?.error(`resolve failed for ${segment.path}: ${error.message}`);
-          sendText(res, 502, `failed to resolve 115 link: ${error.message}\n`, { 'Cache-Control': 'no-store' }, method);
+          sendText(res, 502, `failed to resolve direct link: ${error.message}\n`, { 'Cache-Control': 'no-store' }, method);
         }
         return;
       }

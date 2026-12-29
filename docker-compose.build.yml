@@ -4,13 +4,13 @@
 #   docker compose -f docker-compose.yml -f docker-compose.build.yml --profile tools run --rm ingest
 services:
   channel:
-    image: openlist-hls-carousel:local
+    image: hls-carousel:local
     build:
       context: .
       dockerfile: Dockerfile
 
   ingest:
-    image: openlist-hls-carousel:local
+    image: hls-carousel:local
     build:
       context: .
       dockerfile: Dockerfile

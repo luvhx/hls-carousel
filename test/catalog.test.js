@@ -36,9 +36,37 @@ test('fills default video ids and titles', () => {
     epoch: EPOCH,
     segments: [{ path: '/some/movie-file.ts', duration: 1 }],
   });
-  assert.equal(catalog.channelName, 'OpenList Live');
+  assert.equal(catalog.channelName, 'HLS Carousel');
   assert.equal(catalog.segments[0].title, 'movie-file');
   assert.match(catalog.segments[0].video, /^video-[0-9a-f]{8}$/);
+});
+
+test('accepts ready-to-play url segments without a path', () => {
+  const catalog = parseCatalog({
+    epoch: EPOCH,
+    segments: [{
+      url: 'https://cdn.example.com/hls/movie/seg_00000.ts?sig=abc',
+      duration: 10,
+    }],
+  });
+  const [segment] = catalog.segments;
+  assert.equal(segment.path, null);
+  assert.equal(segment.url, 'https://cdn.example.com/hls/movie/seg_00000.ts?sig=abc');
+  assert.equal(segment.title, 'seg_00000');
+  assert.equal(segment.id.length, 16);
+});
+
+test('keeps both path and url and identifies by path', () => {
+  const catalog = parseCatalog({
+    epoch: EPOCH,
+    segments: [{
+      path: '/channel/a/seg.ts',
+      url: 'https://cdn.example.com/channel/a/seg.ts',
+      duration: 1,
+    }],
+  });
+  assert.equal(catalog.segments[0].path, '/channel/a/seg.ts');
+  assert.equal(catalog.segments[0].url, 'https://cdn.example.com/channel/a/seg.ts');
 });
 
 test('falls back to generatedAt for epoch', () => {
@@ -55,4 +83,5 @@ test('rejects malformed catalogs', () => {
   assert.throws(() => parseCatalog({ epoch: EPOCH, segments: [{ path: '/a.ts', duration: 0 }] }), CatalogError);
   assert.throws(() => parseCatalog({ epoch: 'not-a-date', segments: [{ path: '/a.ts', duration: 1 }] }), CatalogError);
   assert.throws(() => parseCatalog({ epoch: EPOCH, segments: [{ path: '/', duration: 1 }] }), CatalogError);
+  assert.throws(() => parseCatalog({ epoch: EPOCH, segments: [{ duration: 1 }] }), CatalogError);
 });

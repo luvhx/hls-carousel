@@ -10,6 +10,10 @@ data/*
 media/*
 !media/.gitkeep
 
+# local HLS output (local output backend)
+hls/*
+!hls/.gitkeep
+
 # temporary artefacts
 *.tmp
 *.log

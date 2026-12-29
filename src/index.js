@@ -35,7 +35,11 @@ async function main() {
     });
     logger.info(`segment links: redirect mode via ${config.openlistUrl} (cache ${Math.round(config.linkTtlMs / 1000)}s)`);
   } else {
-    logger.info(`segment links: direct OpenList 302 via ${config.openlistPublicBase}`);
+    logger.info(
+      config.segmentUrlTemplate
+        ? 'segment links: direct URLs from SEGMENT_PUBLIC_BASE/SEGMENT_URL_TEMPLATE'
+        : 'segment links: direct URLs from catalog segment.url fields',
+    );
   }
 
   const catalogStore = new CatalogStore(config.catalogPath, {
@@ -60,10 +64,10 @@ async function main() {
   server.listen(config.port, '0.0.0.0', () => {
     const address = server.address();
     const port = typeof address === 'object' && address ? address.port : config.port;
-    logger.info(`openlist-hls-carousel v${VERSION} listening on :${port}`);
+    logger.info(`hls-carousel v${VERSION} listening on :${port}`);
     logger.info(`playlist: http://<host>:${port}/live.m3u8`);
-    if (config.mode === 'openlist') {
-      logger.info('videos are referenced through OpenList /d/ 302 URLs; watch the 115 User-Agent if playback returns 403');
+    if (config.mode === 'direct') {
+      logger.info('segment URLs come from catalog/url template; media bytes stay off this service');
     }
   });
 

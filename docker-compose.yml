@@ -1,19 +1,19 @@
-# OpenList HLS 轮播频道
+# HLS Carousel · 通用 HLS 伪直播轮播
 #
-#   1) cp .env.example .env  →  填 OpenList 地址、Token、对外地址
-#   2) 放入/选择源视频，运行 ingest 生成 HLS 分片并上传到 115
+#   1) cp .env.example .env  →  配置存储、URL、输出后端
+#   2) 放入/选择源视频，运行 ingest 生成 HLS 分片
 #   3) docker compose up -d
 #   4) VLC 打开 http://<host>:8080/live.m3u8
 #
-# 媒体播放时，m3u8 里的分片 URL 指向 OpenList /d/，由 OpenList 302 到 115；
-# 本服务只返回 playlists（几分钟才会请求一次）。
+# 本服务只负责动态 m3u8 / 换链；视频分片由你配置的直链存储（OpenList、CDN、S3、
+# WebDAV、Nginx 等）直接提供给播放器。
 
-name: openlist-hls-carousel
+name: hls-carousel
 
 services:
   channel:
-    image: ${IMAGE:-ghcr.io/luvhx/openlist-hls-carousel:latest}
-    container_name: openlist-hls-carousel
+    image: ${IMAGE:-ghcr.io/luvhx/hls-carousel:latest}
+    container_name: hls-carousel
     restart: unless-stopped
     env_file: .env
     environment:
@@ -44,7 +44,7 @@ services:
   #   docker compose --profile tools run --rm ingest
   #   docker compose --profile tools run --rm ingest --openlist-input /115/videos
   ingest:
-    image: ${IMAGE:-ghcr.io/luvhx/openlist-hls-carousel:latest}
+    image: ${IMAGE:-ghcr.io/luvhx/hls-carousel:latest}
     profiles: ["tools"]
     init: true
     env_file: .env
@@ -54,6 +54,9 @@ services:
     volumes:
       - ./data:/data
       - ./media:/media:ro
+      # local 输出后端：分片写到宿主机 ./hls；需要你自己用 Web 服务器/CDN/网盘挂载
+      # 把它暴露成 SEGMENT_PUBLIC_BASE 对应的 URL。
+      - ./hls:/hls
     entrypoint: ["node", "src/ingest.js"]
     # 覆盖镜像默认 CMD，避免把 "node src/index.js" 当作 ingest 的参数；
     # docker compose run ... ingest <参数> 时，这些参数会替换空 command。

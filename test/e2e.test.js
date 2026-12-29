@@ -10,6 +10,7 @@ import { loadConfig } from '../src/config.js';
 import { OpenListClient } from '../src/openlist.js';
 import { LinkResolver, createServer } from '../src/server.js';
 import { startMockOpenList } from './helpers/mock-openlist.js';
+import { startStaticServer } from './helpers/static-server.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
@@ -119,7 +120,7 @@ test('ingest -> dynamic live playlist -> 302 direct playback (openlist + redirec
       OPENLIST_TOKEN: mock.token,
       OPENLIST_USERNAME: '',
       OPENLIST_PASSWORD: '',
-      OPENLIST_PUBLIC_BASE: mock.url,
+      SEGMENT_PUBLIC_BASE: `${mock.url}/d`,
       FFMPEG_PATH: FFMPEG,
     },
     timeout: 120_000,
@@ -137,8 +138,8 @@ test('ingest -> dynamic live playlist -> 302 direct playback (openlist + redirec
   const directConfig = loadConfig({
     PORT: '0',
     CATALOG_PATH: catalogPath,
-    SEGMENT_MODE: 'openlist',
-    OPENLIST_PUBLIC_BASE: mock.url,
+    SEGMENT_MODE: 'direct',
+    SEGMENT_PUBLIC_BASE: `${mock.url}/d`,
     HLS_WINDOW: '3',
   });
   const directServer = createServer({
@@ -172,8 +173,8 @@ test('ingest -> dynamic live playlist -> 302 direct playback (openlist + redirec
   assert.equal(healthResponse.status, 200);
   const health = await healthResponse.json();
   assert.equal(health.ok, true);
-  assert.equal(health.mode, 'openlist');
-  assert.equal(health.channelName, 'OpenList Live');
+  assert.equal(health.mode, 'direct');
+  assert.equal(health.channelName, 'HLS Carousel');
 
   const nowResponse = await fetch(`${directUrl}/api/now`);
   assert.equal(nowResponse.status, 200);
@@ -306,4 +307,96 @@ test('ingest can read sources from OpenList and skips its own output subtree', {
   assert.equal(new Set(catalog.segments.map((segment) => segment.video)).size, 1);
   assert.equal(catalog.segments.every((segment) => mock.files.has(segment.path)), true);
   assert.equal(mock.files.get('/source/hls/channel/old/seg_00000.ts').toString(), 'old segment');
+});
+
+test('local output backend + catalog URL fields work without OpenList', {
+  timeout: 120_000,
+}, async (t) => {
+  if (!ffmpegAvailable()) {
+    t.skip('ffmpeg is not available; set FFMPEG_PATH or install ffmpeg');
+    return;
+  }
+
+  const workDir = await mkdtemp(path.join(os.tmpdir(), 'hls-carousel-local-'));
+  const mediaDir = path.join(workDir, 'media');
+  const outputDir = path.join(workDir, 'www');
+  const catalogPath = path.join(workDir, 'catalog.json');
+  await mkdir(mediaDir, { recursive: true });
+  t.after(() => rm(workDir, { recursive: true, force: true }));
+
+  generateTestVideo(path.join(mediaDir, 'local-only.mp4'), 550);
+
+  const staticServer = await startStaticServer(outputDir);
+  t.after(() => staticServer.close());
+
+  const epoch = new Date(Date.now() - 1_800_000).toISOString();
+  const ingest = await runCommand(process.execPath, [
+    path.join(ROOT, 'src/ingest.js'),
+    '--input', mediaDir,
+    '--output', 'local',
+    '--output-dir', outputDir,
+    '--dest', '/channel',
+    '--catalog', catalogPath,
+    '--hls-time', '2',
+    '--epoch', epoch,
+    '--concurrency', '2',
+  ], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      OPENLIST_URL: '',
+      OPENLIST_TOKEN: '',
+      OPENLIST_USERNAME: '',
+      OPENLIST_PASSWORD: '',
+      OPENLIST_PUBLIC_BASE: '',
+      OUTPUT_BACKEND: 'local',
+      SEGMENT_URL_TEMPLATE: '',
+      SEGMENT_PUBLIC_BASE: staticServer.url,
+      FFMPEG_PATH: FFMPEG,
+    },
+    timeout: 90_000,
+  });
+  assert.equal(ingest.status, 0, `ingest failed\nstdout:\n${ingest.stdout}\nstderr:\n${ingest.stderr}`);
+
+  const catalog = JSON.parse(await readFile(catalogPath, 'utf8'));
+  assert.equal(catalog.segments.length > 0, true);
+  for (const segment of catalog.segments) {
+    assert.equal(segment.url, `${staticServer.url}${segment.path}`);
+    const bytes = await readFile(path.join(outputDir, segment.path));
+    assert.equal(bytes[0], 0x47);
+  }
+
+  // No SEGMENT_PUBLIC_BASE / SEGMENT_URL_TEMPLATE: the channel must use the
+  // ready-to-play URLs embedded in the catalog.
+  const config = loadConfig({
+    PORT: '0',
+    CATALOG_PATH: catalogPath,
+    SEGMENT_MODE: 'direct',
+    HLS_WINDOW: '3',
+  });
+  assert.equal(config.segmentUrlTemplate, null);
+  const server = createServer({
+    config,
+    catalogStore: new CatalogStore(catalogPath),
+    logger: quietLogger,
+  });
+  const channelUrl = await listen(server);
+  t.after(() => closeServer(server));
+
+  const playlistResponse = await fetch(`${channelUrl}/live.m3u8`);
+  assert.equal(playlistResponse.status, 200);
+  const playlist = await playlistResponse.text();
+  const uris = playlist.split('\n').filter((line) => line && !line.startsWith('#'));
+  assert.equal(uris.length > 0, true);
+  assert.equal(uris.every((uri) => uri.startsWith(`${staticServer.url}/channel/`)), true);
+
+  const playback = await runCommand(FFMPEG, [
+    '-hide_banner',
+    '-loglevel', 'error',
+    '-i', `${channelUrl}/live.m3u8`,
+    '-t', '2',
+    '-f', 'null',
+    '-',
+  ], { timeout: 60_000 });
+  assert.equal(playback.status, 0, `ffmpeg HLS playback failed:\n${playback.stderr}`);
 });

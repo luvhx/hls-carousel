@@ -55,8 +55,8 @@ function needsDiscontinuity(catalog, absSeq) {
  * Build a live (never-ending) HLS media playlist for the current wall-clock time.
  *
  * The playlist contains the most recent `window` complete segments. Every segment
- * URI is resolved by the caller (normally to an OpenList /d/ URL, which answers
- * with a 302 to 115's CDN).
+ * URI is resolved by the caller (normally to a storage/CDN URL, or an OpenList
+ * /d/ URL that answers with a 302 to the storage).
  */
 export function buildLivePlaylist(catalog, nowMs, { window = 3, segmentUrl, includeProgramDateTime = true } = {}) {
   if (typeof segmentUrl !== 'function') {

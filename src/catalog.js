@@ -25,20 +25,32 @@ function requireFiniteNumber(value, name) {
   return number;
 }
 
+function fallbackTitle(source) {
+  try {
+    return titleFromPath(new URL(source).pathname);
+  } catch {
+    return titleFromPath(source);
+  }
+}
+
 /**
  * Validate and normalise a catalog document.
  *
  * Expected shape:
  * {
  *   "version": 1,
- *   "channelName": "OpenList Live",
+ *   "channelName": "HLS Carousel",
  *   "epoch": "2026-01-01T00:00:00.000Z",
  *   "generatedAt": "...",
  *   "segments": [
- *     { "path": "/hls/channel/video-abcd/seg_00000.ts",
+ *     { "path": "/channel/video-abcd/seg_00000.ts",
+ *       "url": "https://cdn.example.com/channel/video-abcd/seg_00000.ts",
  *       "duration": 10.0, "video": "video-abcd", "title": "Movie" }
  *   ]
  * }
+ *
+ * A segment needs either "path" (mapped to a URL by the running service) or
+ * "url" (a ready-to-play URL). "path" is still required in redirect mode.
  */
 export function parseCatalog(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -58,13 +70,21 @@ export function parseCatalog(raw) {
     if (!item || typeof item !== 'object') {
       throw new CatalogError(`catalog.segments[${index}] must be an object`);
     }
-    if (typeof item.path !== 'string' || item.path.trim() === '') {
-      throw new CatalogError(`catalog.segments[${index}].path is required`);
+    const hasPath = typeof item.path === 'string' && item.path.trim() !== '';
+    const hasUrl = typeof item.url === 'string' && item.url.trim() !== '';
+    if (!hasPath && !hasUrl) {
+      throw new CatalogError(`catalog.segments[${index}] needs a path or url`);
     }
-    const path = normalizeOpenListPath(item.path);
-    if (path === '/') {
-      throw new CatalogError(`catalog.segments[${index}].path must point to a file`);
+
+    let path = null;
+    if (hasPath) {
+      path = normalizeOpenListPath(item.path);
+      if (path === '/') {
+        throw new CatalogError(`catalog.segments[${index}].path must point to a file`);
+      }
     }
+    const url = hasUrl ? item.url.trim() : null;
+    const source = path ?? url;
 
     const durationSec = requireFiniteNumber(item.duration, `catalog.segments[${index}].duration`);
     if (durationSec <= 0) {
@@ -73,16 +93,17 @@ export function parseCatalog(raw) {
     const durationMs = Math.max(1, Math.round(durationSec * 1000));
     const video = typeof item.video === 'string' && item.video.trim()
       ? item.video.trim()
-      : `video-${crypto.createHash('sha1').update(path).digest('hex').slice(0, 8)}`;
+      : `video-${crypto.createHash('sha1').update(source).digest('hex').slice(0, 8)}`;
     const title = typeof item.title === 'string' && item.title.trim()
       ? item.title.trim()
-      : titleFromPath(path);
-    const id = crypto.createHash('sha1').update(path).digest('hex').slice(0, 16);
+      : fallbackTitle(source);
+    const id = crypto.createHash('sha1').update(source).digest('hex').slice(0, 16);
 
     return {
       index,
       id,
       path,
+      url,
       durationSec,
       durationMs,
       video,
@@ -125,7 +146,7 @@ export function parseCatalog(raw) {
 
   const channelName = typeof raw.channelName === 'string' && raw.channelName.trim()
     ? raw.channelName.trim()
-    : 'OpenList Live';
+    : 'HLS Carousel';
 
   return {
     version: raw.version ?? 1,

@@ -1,6 +1,14 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
@@ -8,6 +16,7 @@ import { parseCatalog } from './catalog.js';
 import { parseHlsMediaPlaylist } from './hls.js';
 import { OpenListClient } from './openlist.js';
 import {
+  applySegmentUrlTemplate,
   baseName,
   createLogger,
   extName,
@@ -16,6 +25,7 @@ import {
   joinOpenListPath,
   normalizeOpenListPath,
   readJson,
+  resolveSegmentUrlTemplate,
   shortHash,
   slugify,
   titleFromPath,
@@ -24,9 +34,9 @@ import {
 
 const logger = createLogger('ingest');
 
-const USAGE = `openlist-hls-carousel ingest
+const USAGE = `hls-carousel ingest
 
-把视频预处理为 HLS 分片，上传到 OpenList（115），并生成频道 catalog.json。
+把视频预处理为 HLS 分片，写入任意存储，并生成频道 catalog.json。
 
 用法：
   node src/ingest.js [选项]
@@ -35,18 +45,27 @@ const USAGE = `openlist-hls-carousel ingest
   --input <目录或文件>          本地视频目录/文件（默认 $INGEST_INPUT 或 /media）
   --openlist-input <路径>       直接从 OpenList 目录/文件读取（例如 /115/videos）
 
-输出/行为：
-  --dest <OpenList 路径>        分片上传目录（默认 $INGEST_DEST 或 /hls/channel）
+输出（--output，默认自动：设置了 OPENLIST_URL 时为 openlist，否则为 local）：
+  --output <openlist|local>     分片写到哪里
+  --dest <路径/URL 路径>        自 --output 起的目标路径（默认 $INGEST_DEST 或 /channel）
+  --output-dir <目录>           local 输出根目录（默认 $OUTPUT_DIR 或 /hls）
+
+URL（写进 catalog 的播放地址）：
+  --url-template <模板>         例如 https://cdn.example.com{path}
+                                默认由 $SEGMENT_URL_TEMPLATE 或 $SEGMENT_PUBLIC_BASE 推导；
+                                都没有时 catalog 只写 path，channel 需自行配置映射
+
+行为：
   --catalog <文件>              catalog 输出路径（默认 $CATALOG_PATH 或 /data/catalog.json）
   --hls-time <秒>               目标分片时长（默认 $HLS_TIME 或 10）
   --epoch <ISO 时间>            频道时间轴起点；默认沿用已有 catalog 的 epoch，否则当前时间
   --channel-name <名称>         频道名（默认 $CHANNEL_NAME 或已有名称）
-  --concurrency <1-16>          分片上传并发（默认 $INGEST_CONCURRENCY 或 4）
+  --concurrency <1-16>          分片上传/写入并发（默认 $INGEST_CONCURRENCY 或 4）
   --transcode                   强制重新编码为 H.264/AAC（版本兼容性最好，但慢）
   --fallback-transcode          直接复制失败时自动改用重新编码
   -h, --help                    显示帮助
 
-OpenList 连接（环境变量）：
+OpenList（可选集成；输入或输出使用 OpenList 时才需要）：
   OPENLIST_URL=http://openlist:5244
   OPENLIST_TOKEN=...            或者 OPENLIST_USERNAME / OPENLIST_PASSWORD
 `;
@@ -57,7 +76,10 @@ function parseCli() {
       options: {
         input: { type: 'string' },
         'openlist-input': { type: 'string' },
+        output: { type: 'string' },
         dest: { type: 'string' },
+        'output-dir': { type: 'string' },
+        'url-template': { type: 'string' },
         catalog: { type: 'string' },
         'hls-time': { type: 'string' },
         epoch: { type: 'string' },
@@ -304,6 +326,29 @@ async function loadExistingCatalog(filePath) {
   return null;
 }
 
+function assertSafeDest(dest) {
+  const parts = normalizeOpenListPath(dest).split('/').filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error('--dest 不能是根目录');
+  }
+  if (parts.some((part) => part === '.' || part === '..')) {
+    throw new Error('--dest 不能包含 . 或 .. 路径段');
+  }
+}
+
+function safeLocalJoin(root, logicalPath) {
+  const rootResolved = path.resolve(root);
+  const parts = normalizeOpenListPath(logicalPath).split('/').filter(Boolean);
+  if (parts.some((part) => part === '.' || part === '..')) {
+    throw new Error(`不安全的输出路径：${logicalPath}`);
+  }
+  const full = path.resolve(rootResolved, ...parts);
+  if (full !== rootResolved && !full.startsWith(`${rootResolved}${path.sep}`)) {
+    throw new Error(`输出路径逃出了 OUTPUT_DIR：${logicalPath}`);
+  }
+  return full;
+}
+
 async function main() {
   const { values } = parseCli();
   if (values.help) {
@@ -317,15 +362,28 @@ async function main() {
   const env = process.env;
   const openlistInput = values['openlist-input'] ?? env.INGEST_OPENLIST_INPUT ?? '';
   const inputPath = values.input ?? env.INGEST_INPUT ?? '/media';
-  const dest = normalizeOpenListPath(values.dest ?? env.INGEST_DEST ?? '/hls/channel');
-  if (dest === '/') throw new Error('--dest 不能是根目录');
+  const openlistUrl = env.OPENLIST_URL ?? '';
+  const requestedOutput = String(values.output ?? env.OUTPUT_BACKEND ?? '').trim().toLowerCase();
+  const outputBackend = requestedOutput || (openlistUrl ? 'openlist' : 'local');
+  if (outputBackend !== 'openlist' && outputBackend !== 'local') {
+    throw new Error('--output / OUTPUT_BACKEND 只能是 openlist 或 local');
+  }
+
+  const dest = normalizeOpenListPath(values.dest ?? env.INGEST_DEST ?? '/channel');
+  assertSafeDest(dest);
+  const outputDir = path.resolve(values['output-dir'] ?? env.OUTPUT_DIR ?? '/hls');
+  if (outputDir === path.parse(outputDir).root) {
+    throw new Error('--output-dir / OUTPUT_DIR 不能是文件系统根目录');
+  }
 
   const catalogPath = path.resolve(values.catalog ?? env.CATALOG_PATH ?? '/data/catalog.json');
   const hlsTime = parseHlsTime(values['hls-time'] ?? env.HLS_TIME ?? '10');
   const concurrency = parseConcurrency(values.concurrency ?? env.INGEST_CONCURRENCY ?? '4');
   const ffmpegPath = env.FFMPEG_PATH || 'ffmpeg';
-  const openlistUrl = env.OPENLIST_URL ?? '';
-  if (!openlistUrl) throw new Error('需要设置 OPENLIST_URL（例如 http://openlist:5244）');
+  const urlTemplate = values['url-template'] ?? resolveSegmentUrlTemplate(env);
+  if (urlTemplate && !urlTemplate.includes('{path}')) {
+    throw new Error('URL 模板必须包含 {path} 占位符');
+  }
 
   const existingCatalog = await loadExistingCatalog(catalogPath);
 
@@ -339,29 +397,48 @@ async function main() {
     values['channel-name']
     ?? env.CHANNEL_NAME
     ?? existingCatalog?.channelName
-    ?? 'OpenList Live',
-  ).trim() || 'OpenList Live';
+    ?? 'HLS Carousel',
+  ).trim() || 'HLS Carousel';
 
-  const client = new OpenListClient({
-    baseUrl: openlistUrl,
-    token: env.OPENLIST_TOKEN ?? '',
-    username: env.OPENLIST_USERNAME ?? '',
-    password: env.OPENLIST_PASSWORD ?? '',
-    userAgent: env.OPENLIST_USER_AGENT || 'openlist-hls-carousel/1.0',
-    logger,
-  });
-  const sourceUserAgent = env.OPENLIST_SOURCE_USER_AGENT || client.userAgent;
+  const needsOpenList = Boolean(openlistInput) || outputBackend === 'openlist';
+  let client = null;
+  if (needsOpenList) {
+    if (!openlistUrl) {
+      throw new Error('使用 OpenList 输入或 OPENLIST_URL 输出时需要设置 OPENLIST_URL（例如 http://openlist:5244）');
+    }
+    client = new OpenListClient({
+      baseUrl: openlistUrl,
+      token: env.OPENLIST_TOKEN ?? '',
+      username: env.OPENLIST_USERNAME ?? '',
+      password: env.OPENLIST_PASSWORD ?? '',
+      userAgent: env.OPENLIST_USER_AGENT || 'hls-carousel/1.0',
+      logger,
+    });
+  }
+  const sourceUserAgent = client ? (env.OPENLIST_SOURCE_USER_AGENT || client.userAgent) : '';
+
+  if (outputBackend === 'local') {
+    await mkdir(outputDir, { recursive: true });
+  }
+  if (urlTemplate) {
+    logger.info(`播放 URL 模板：${urlTemplate}`);
+  } else {
+    logger.warn('未配置 SEGMENT_PUBLIC_BASE / SEGMENT_URL_TEMPLATE：catalog 只写 path，channel 需要额外配置 URL 映射');
+  }
 
   let videos;
   if (openlistInput) {
-    const sourceRoot = normalizeOpenListPath(openlistInput);
-    if (sourceRoot === dest) {
-      throw new Error('INGEST_DEST 不能与 OpenList 源目录相同；请把源目录和 HLS 输出目录分开');
+    let excludeDest = null;
+    if (outputBackend === 'openlist') {
+      const sourceRoot = normalizeOpenListPath(openlistInput);
+      if (sourceRoot === dest) {
+        throw new Error('INGEST_DEST 不能与 OpenList 源目录相同；请把源目录和 HLS 输出目录分开');
+      }
+      // Only exclude the output tree when it sits inside the source tree. If
+      // the source itself lives under the output directory (e.g. .../originals),
+      // it must not be filtered out.
+      excludeDest = dest.startsWith(`${sourceRoot}/`) ? dest : null;
     }
-    // Only exclude the output tree when it sits inside the source tree. If the
-    // source itself lives under the output directory (e.g. .../originals), it
-    // must not be filtered out.
-    const excludeDest = dest.startsWith(`${sourceRoot}/`) ? dest : null;
     logger.info(`扫描 OpenList 目录：${openlistInput}`);
     videos = await collectOpenListVideos(client, openlistInput, { excludePath: excludeDest });
   } else {
@@ -369,9 +446,14 @@ async function main() {
     videos = await collectLocalVideos(inputPath);
   }
   if (videos.length === 0) throw new Error('没有找到任何视频文件');
-  logger.info(`发现 ${videos.length} 个视频（按路径排序），目标：OpenList ${dest}`);
+  const targetDescription = outputBackend === 'openlist'
+    ? `OpenList ${dest}`
+    : `本地目录 ${safeLocalJoin(outputDir, dest)}`;
+  logger.info(`发现 ${videos.length} 个视频（按路径排序），输出：${targetDescription}`);
 
-  await client.ensureDir(dest);
+  if (outputBackend === 'openlist') {
+    await client.ensureDir(dest);
+  }
 
   const catalogSegments = [];
   let processed = 0;
@@ -415,20 +497,31 @@ async function main() {
         );
       }
 
-      await client.ensureDir(videoDest);
-      let uploaded = 0;
+      if (outputBackend === 'local') {
+        await mkdir(safeLocalJoin(outputDir, videoDest), { recursive: true });
+      } else {
+        await client.ensureDir(videoDest);
+      }
+
+      let written = 0;
       await mapLimit(segments, concurrency, async (segment) => {
-        const remotePath = joinOpenListPath(videoDest, segment.fileName);
-        await client.uploadFile(segment.localPath, remotePath);
-        uploaded += 1;
-        if (uploaded % 25 === 0 || uploaded === segments.length) {
-          logger.info(`  已上传 ${uploaded}/${segments.length}`);
+        const logicalPath = joinOpenListPath(videoDest, segment.fileName);
+        if (outputBackend === 'openlist') {
+          await client.uploadFile(segment.localPath, logicalPath);
+        } else {
+          await copyFile(segment.localPath, safeLocalJoin(outputDir, logicalPath));
+        }
+        written += 1;
+        if (written % 25 === 0 || written === segments.length) {
+          logger.info(`  已${outputBackend === 'openlist' ? '上传' : '写入'} ${written}/${segments.length}`);
         }
       });
 
       for (const segment of segments) {
+        const logicalPath = joinOpenListPath(videoDest, segment.fileName);
         catalogSegments.push({
-          path: joinOpenListPath(videoDest, segment.fileName),
+          path: logicalPath,
+          ...(urlTemplate ? { url: applySegmentUrlTemplate(urlTemplate, logicalPath) } : {}),
           duration: segment.duration,
           video: videoId,
           title,

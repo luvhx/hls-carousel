@@ -1,4 +1,8 @@
-import { parseIntEnv, trimTrailingSlashes } from './util.js';
+import {
+  parseIntEnv,
+  resolveSegmentUrlTemplate,
+  trimTrailingSlashes,
+} from './util.js';
 
 export class ConfigError extends Error {
   constructor(message) {
@@ -16,9 +20,11 @@ function parseBoolean(value, fallback) {
 }
 
 export function loadConfig(env = process.env) {
-  const mode = String(env.SEGMENT_MODE ?? 'openlist').trim().toLowerCase();
-  if (mode !== 'openlist' && mode !== 'redirect') {
-    throw new ConfigError('SEGMENT_MODE must be "openlist" or "redirect"');
+  const rawMode = String(env.SEGMENT_MODE ?? 'direct').trim().toLowerCase();
+  // "openlist" was the pre-2.0 name of the direct mode; keep it as an alias.
+  const mode = rawMode === 'openlist' ? 'direct' : rawMode;
+  if (mode !== 'direct' && mode !== 'redirect') {
+    throw new ConfigError('SEGMENT_MODE must be "direct" or "redirect"');
   }
 
   const port = parseIntEnv(env.PORT, 8080);
@@ -31,33 +37,23 @@ export function loadConfig(env = process.env) {
     throw new ConfigError('HLS_WINDOW must be an integer between 2 and 20');
   }
 
-  const openlistPublicBase = trimTrailingSlashes(env.OPENLIST_PUBLIC_BASE ?? '');
   const openlistUrl = trimTrailingSlashes(env.OPENLIST_URL ?? '');
   const openlistToken = env.OPENLIST_TOKEN ?? '';
   const openlistUsername = env.OPENLIST_USERNAME ?? '';
   const openlistPassword = env.OPENLIST_PASSWORD ?? '';
+  const segmentUrlTemplate = resolveSegmentUrlTemplate(env);
 
-  if (mode === 'openlist') {
-    if (!openlistPublicBase) {
-      throw new ConfigError(
-        'OPENLIST_PUBLIC_BASE is required in openlist mode '
-        + '(e.g. https://openlist.example.com or /openlist if it shares this domain)',
-      );
-    }
-    if (!/^(https?:\/\/|\/)/i.test(openlistPublicBase)) {
-      throw new ConfigError('OPENLIST_PUBLIC_BASE must be an absolute URL or a root-relative path');
-    }
-  } else {
-    if (!openlistUrl) {
-      throw new ConfigError('OPENLIST_URL is required in redirect mode (the internal OpenList address)');
-    }
-    if (!/^https?:\/\//i.test(openlistUrl)) {
-      throw new ConfigError('OPENLIST_URL must start with http:// or https://');
-    }
+  if (segmentUrlTemplate && !segmentUrlTemplate.includes('{path}')) {
+    throw new ConfigError('SEGMENT_URL_TEMPLATE must contain the {path} placeholder');
   }
 
   if (openlistUrl && !/^https?:\/\//i.test(openlistUrl)) {
     throw new ConfigError('OPENLIST_URL must start with http:// or https://');
+  }
+  if (mode === 'redirect' && !openlistUrl) {
+    throw new ConfigError(
+      'OPENLIST_URL is required in redirect mode (the current redirect resolver is OpenList)',
+    );
   }
 
   return {
@@ -65,12 +61,12 @@ export function loadConfig(env = process.env) {
     port,
     catalogPath: env.CATALOG_PATH || '/data/catalog.json',
     window,
-    openlistPublicBase,
+    segmentUrlTemplate,
     openlistUrl,
     openlistToken,
     openlistUsername,
     openlistPassword,
-    openlistUserAgent: env.OPENLIST_USER_AGENT || 'openlist-hls-carousel/1.0',
+    openlistUserAgent: env.OPENLIST_USER_AGENT || 'hls-carousel/1.0',
     linkTtlMs: Math.max(5, parseIntEnv(env.SEGMENT_LINK_TTL, 300)) * 1000,
     includeProgramDateTime: parseBoolean(env.INCLUDE_PROGRAM_DATE_TIME, true),
   };

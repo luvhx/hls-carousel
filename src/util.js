@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
-export const VERSION = '1.0.0';
+export const VERSION = '2.0.0';
 
 const VIDEO_EXTENSIONS = new Set([
   '.3gp',
@@ -104,6 +104,33 @@ export function parseFloatEnv(value, fallback) {
   if (value === undefined || value === null || value === '') return fallback;
   const parsed = Number.parseFloat(String(value));
   return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+/**
+ * Resolve the generic "path -> playback URL" template from the environment.
+ *
+ * SEGMENT_URL_TEMPLATE wins. Otherwise SEGMENT_PUBLIC_BASE is the prefix that is
+ * prepended to the encoded segment path. OPENLIST_PUBLIC_BASE is kept as a
+ * legacy alias: the old OpenList direct mode appended "/d" automatically.
+ */
+export function resolveSegmentUrlTemplate(env = process.env) {
+  const template = String(env.SEGMENT_URL_TEMPLATE ?? '').trim();
+  if (template) return template;
+
+  const publicBase = trimTrailingSlashes(env.SEGMENT_PUBLIC_BASE ?? '');
+  if (publicBase) return `${publicBase}{path}`;
+
+  const legacyOpenListBase = trimTrailingSlashes(env.OPENLIST_PUBLIC_BASE ?? '');
+  if (legacyOpenListBase) return `${legacyOpenListBase}/d{path}`;
+
+  return null;
+}
+
+export function applySegmentUrlTemplate(template, segmentPath) {
+  if (!template.includes('{path}')) {
+    throw new Error('segment URL template must contain {path}');
+  }
+  return template.replaceAll('{path}', encodePathForUrl(segmentPath));
 }
 
 export function escapeHtml(value) {

@@ -56,7 +56,7 @@ export class OpenListClient {
     token = '',
     username = '',
     password = '',
-    userAgent = 'openlist-hls-carousel/1.0',
+    userAgent = 'hls-carousel/1.0',
     logger,
     fetchImpl = globalThis.fetch,
   }) {
@@ -257,7 +257,7 @@ export class OpenListClient {
 
   /**
    * Upload one local file through OpenList's /api/fs/put endpoint.
-   * The file ends up on the storage mounted behind OpenList (here: 115).
+   * The file ends up on the storage mounted behind OpenList.
    */
   async uploadFile(localPath, openListPath, { maxAttempts = 3 } = {}) {
     const filePath = normalizeOpenListPath(openListPath);
@@ -313,7 +313,7 @@ export class OpenListClient {
   }
 
   /**
-   * Download a file from an OpenList raw URL (usually a 115 CDN URL) to disk.
+   * Download a file from an OpenList raw URL (usually a storage/CDN URL) to disk.
    */
   async downloadToFile(url, destinationPath, { userAgent } = {}) {
     const headers = { 'User-Agent': userAgent || this.userAgent };
