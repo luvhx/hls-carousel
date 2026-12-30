@@ -49,6 +49,12 @@ function syncIntervalMs() {
   return value * 1000;
 }
 
+function retryIntervalMs() {
+  const value = Number.parseInt(process.env.SYNC_RETRY_INTERVAL ?? '300', 10);
+  if (!Number.isInteger(value) || value < 30) return 300_000;
+  return value * 1000;
+}
+
 function buildChannelJob(channel) {
   const args = [
     '--incremental',
@@ -197,11 +203,13 @@ async function main() {
 
   let failed = false;
   for (;;) {
+    let roundFailed = false;
     for (const job of jobs) {
       if (current.stopping) break;
       const result = await runJob(job, current);
       if (result.code !== 0 && !current.stopping) {
         failed = true;
+        roundFailed = true;
         logger.error(
           job.id
             ? `channel ${job.id} failed${result.signal ? ` (${result.signal})` : ` with code ${result.code}`}`
@@ -210,7 +218,13 @@ async function main() {
       }
     }
     if (values.once || current.stopping) break;
-    await sleep(syncIntervalMs());
+    const waitMs = roundFailed
+      ? Math.min(syncIntervalMs(), retryIntervalMs())
+      : syncIntervalMs();
+    if (roundFailed) {
+      logger.warn(`retrying failed channels in ${Math.round(waitMs / 1000)}s`);
+    }
+    await sleep(waitMs);
     if (current.stopping) break;
   }
 

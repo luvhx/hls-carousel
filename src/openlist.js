@@ -284,20 +284,46 @@ export class OpenListClient {
   /**
    * Create a directory and all missing parents. Existing directories are tolerated.
    */
-  async ensureDir(path) {
+  async ensureDir(path, {
+    maxAttempts = 5,
+    retryBaseDelayMs = 1000,
+  } = {}) {
     const normalized = normalizeOpenListPath(path);
     if (normalized === '/') return;
     const parts = normalized.split('/').filter(Boolean);
     let current = '';
     for (const part of parts) {
       current += `/${part}`;
-      try {
-        await this.mkdir(current);
-      } catch (error) {
-        // The directory may already exist. Verify before giving up.
-        const info = await this.get(current).catch(() => null);
-        if (info?.is_dir) continue;
-        throw error;
+
+      const existing = await this.get(current).catch(() => null);
+      if (existing?.is_dir) continue;
+
+      let lastError = null;
+      let created = false;
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        try {
+          await this.mkdir(current);
+          created = true;
+          break;
+        } catch (error) {
+          lastError = error;
+          const info = await this.get(current).catch(() => null);
+          if (info?.is_dir) {
+            created = true;
+            break;
+          }
+          if (attempt < maxAttempts && isRetryableOpenListError(error)) {
+            await sleep(retryBaseDelayMs * 2 ** (attempt - 1));
+            continue;
+          }
+          break;
+        }
+      }
+      if (!created) {
+        throw new OpenListError(
+          `cannot create directory ${current}: ${lastError?.message ?? 'unknown error'}`,
+          { status: lastError?.status, body: lastError?.body, cause: lastError },
+        );
       }
     }
   }

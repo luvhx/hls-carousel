@@ -118,3 +118,57 @@ test('retries a transient 115 decode panic during fs/get', async () => {
   assert.equal(calls, 2);
   assert.equal(data.raw_url, 'https://cdn.example.com/a.ts');
 });
+
+test('ensureDir skips existing directories', async () => {
+  let calls = 0;
+  const client = new OpenListClient({
+    baseUrl: 'http://openlist.local:5244',
+    token: 'test-token',
+    fetchImpl: async (url) => {
+      calls += 1;
+      assert.equal(new URL(url).pathname, '/api/fs/get');
+      return jsonResponse({ code: 200, message: 'success', data: { is_dir: true } });
+    },
+  });
+
+  await client.ensureDir('/115/hls');
+  assert.equal(calls, 2);
+});
+
+test('ensureDir retries a transient 115 mkdir failure', async () => {
+  let mkdirCalls = 0;
+  let getTestCalls = 0;
+  const client = new OpenListClient({
+    baseUrl: 'http://openlist.local:5244',
+    token: 'test-token',
+    fetchImpl: async (url, options) => {
+      const pathname = new URL(url).pathname;
+      if (pathname === '/api/fs/get') {
+        const body = JSON.parse(options.body);
+        if (body.path === '/115') {
+          return jsonResponse({ code: 200, message: 'success', data: { is_dir: true } });
+        }
+        if (body.path === '/115/hls') {
+          getTestCalls += 1;
+          return jsonResponse({
+            code: 500,
+            message: '{"state":false,"error":"文件不存在或已删除。","errno":20018,"errtype":""}: unexpected error',
+            data: null,
+          });
+        }
+      }
+      if (pathname === '/api/fs/mkdir') {
+        mkdirCalls += 1;
+        if (mkdirCalls === 1) {
+          return jsonResponse({ code: 500, message: 'unexpected error', data: null });
+        }
+        return jsonResponse({ code: 200, message: 'success', data: null });
+      }
+      throw new Error(`unexpected request ${pathname}`);
+    },
+  });
+
+  await client.ensureDir('/115/hls', { maxAttempts: 2, retryBaseDelayMs: 0 });
+  assert.equal(mkdirCalls, 2);
+  assert.equal(getTestCalls, 2);
+});

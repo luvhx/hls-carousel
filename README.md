@@ -187,6 +187,9 @@ docker compose logs -f sync
 SYNC_INTERVAL=300
 ```
 
+如果某一轮有频道失败，会在 `SYNC_RETRY_INTERVAL` 后重试（默认 300 秒，最小 30 秒），
+而不是等完整个 `SYNC_INTERVAL`；成功一轮后恢复使用 `SYNC_INTERVAL`。
+
 增量状态保存在 `catalog.json.state.json`；每个频道各自一份。
 **如果从旧版本升级，第一次 sync 没有状态文件，会全量处理一次**；之后才进入增量。
 也可以手动执行：
@@ -354,11 +357,11 @@ docker buildx imagetools inspect ghcr.io/luvhx/hls-carousel:latest
 | `latest` | main 分支最新构建 |
 | `main` | main 分支构建 |
 | `sha-<短 SHA>` | 特定提交 |
-| `v3.x.y` / `3.x.y` / `3.x` | 版本标签（由 tag 构建产生，当前为 `v3.0.0` / `3.0.0` / `3.0`） |
+| `v3.x.y` / `3.x.y` / `3.x` | 版本标签（由 tag 构建产生，当前为 `v3.0.1` / `3.0.1` / `3.0`） |
 
 镜像包地址：[github.com/users/luvhx/packages/container/package/hls-carousel](https://github.com/users/luvhx/packages/container/package/hls-carousel)。
 
-`docker-compose.yml` 默认使用 `latest`；想固定版本可设置 `IMAGE=ghcr.io/luvhx/hls-carousel:3.0.0`。
+`docker-compose.yml` 默认使用 `latest`；想固定版本可设置 `IMAGE=ghcr.io/luvhx/hls-carousel:3.0.1`。
 
 ## 三种典型接法
 
@@ -501,6 +504,7 @@ OPENLIST_TOKEN=...
 | `OPENLIST_USERNAME` / `OPENLIST_PASSWORD` | 无 | 不填令牌时自动登录 |
 | `OPENLIST_USER_AGENT` | `hls-carousel/1.0` | 调 OpenList API 的 UA |
 | `SYNC_INTERVAL` | `300` | 自动同步间隔（秒，最少 30） |
+| `SYNC_RETRY_INTERVAL` | `300` | 有频道失败时的重试间隔（秒，最少 30） |
 
 频道的 `source`、`dest`、`name`、`catalog`、`state`、`hlsTime`、`concurrency`、
 `epoch`、`transcode`、`fallbackTranscode`、`window`、`includeProgramDateTime`、
@@ -545,6 +549,9 @@ OPENLIST_TOKEN=...
   `hls-carousel` v2.0.2 起会对这类 `code=500` 响应自动重试（指数退避）；如果仍频繁失败，
   请把频道 JSON 里的 `concurrency` 设为 1~2，并更新到包含 115driver #105 修复的 OpenList 构建
   （OpenList v4.2.10 使用的仍是 v1.3.5），或改用 115 Open 驱动。
+- **创建目录偶发 `POST /api/fs/mkdir failed with code 500: ... errno 20018`**：
+  115 Cloud/OpenList 偶发的瞬时错误。v3.0.1 起 `ensureDir` 会逐级检查目录并自动重试；
+  如果频繁出现，`sync` 会在 `SYNC_RETRY_INTERVAL` 后重试该轮，而不是等完整个 `SYNC_INTERVAL`。
 - 以上 UA / `f` / Cookie 说明仅针对 115；其他存储按该平台自己的直链规则处理。
 
 ## 播放与同步说明
