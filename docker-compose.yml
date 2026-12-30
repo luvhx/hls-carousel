@@ -1,9 +1,9 @@
 # HLS Carousel · 通用 HLS 伪直播轮播
 #
 #   1) cp .env.example .env  →  配置存储、URL、输出后端
-#   2) 放入/选择源视频，运行 ingest 生成 HLS 分片
+#   2) 复制 channels.example.json 为 data/channels.json，配置频道和源目录
 #   3) docker compose up -d
-#   4) VLC 打开 http://<host>:7811/live.m3u8
+#   4) VLC 打开 http://<host>:7811/<channel-id>/live.m3u8
 #
 # 本服务只负责动态 m3u8 / 换链；视频分片由你配置的直链存储（OpenList、CDN、S3、
 # WebDAV、Nginx 等）直接提供给播放器。
@@ -19,7 +19,6 @@ services:
     environment:
       TZ: "${TZ:-Asia/Shanghai}"
       PORT: "7811"
-      CATALOG_PATH: "/data/catalog.json"
     ports:
       - "${APP_PORT:-7811}:7811"
     volumes:
@@ -40,27 +39,24 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # 预处理工具，不随 compose up 启动：
-  #   docker compose --profile tools run --rm ingest
-  #   docker compose --profile tools run --rm ingest --openlist-input /115/videos
-  ingest:
+  # 手动触发一轮同步（不随 compose up 启动）：
+  #   docker compose --profile tools run --rm sync-once
+  #   docker compose --profile tools run --rm sync-once --once --channel anime
+  sync-once:
     image: ${IMAGE:-ghcr.io/luvhx/hls-carousel:latest}
     profiles: ["tools"]
     init: true
     env_file: .env
     environment:
       TZ: "${TZ:-Asia/Shanghai}"
-      CATALOG_PATH: "/data/catalog.json"
     volumes:
       - ./data:/data
       - ./media:/media:ro
       # local 输出后端：分片写到宿主机 ./hls；需要你自己用 Web 服务器/CDN/网盘挂载
       # 把它暴露成 SEGMENT_PUBLIC_BASE 对应的 URL。
       - ./hls:/hls
-    entrypoint: ["node", "src/ingest.js"]
-    # 覆盖镜像默认 CMD，避免把 "node src/index.js" 当作 ingest 的参数；
-    # docker compose run ... ingest <参数> 时，这些参数会替换空 command。
-    command: []
+    entrypoint: ["node", "src/sync.js"]
+    command: ["--once"]
     restart: "no"
     logging:
       driver: json-file
@@ -77,7 +73,6 @@ services:
     env_file: .env
     environment:
       TZ: "${TZ:-Asia/Shanghai}"
-      CATALOG_PATH: "/data/catalog.json"
     volumes:
       - ./data:/data
       - ./media:/media:ro

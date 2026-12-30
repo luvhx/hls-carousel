@@ -1,7 +1,7 @@
 # 本地构建（不想拉 GHCR 镜像或改了代码时用）
 #
 #   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
-#   docker compose -f docker-compose.yml -f docker-compose.build.yml --profile tools run --rm ingest
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml --profile tools run --rm sync-once
 services:
   channel:
     image: hls-carousel:local
@@ -9,7 +9,7 @@ services:
       context: .
       dockerfile: Dockerfile
 
-  ingest:
+  sync-once:
     image: hls-carousel:local
     build:
       context: .

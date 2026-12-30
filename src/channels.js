@@ -66,28 +66,39 @@ function normalizeChannel(raw, index, baseDir) {
 
   const name = String(raw.name ?? id).trim() || id;
 
-  if (!raw.source || typeof raw.source !== 'object' || Array.isArray(raw.source)) {
-    throw new ChannelConfigError(`channels[${index}].source must be an object`);
+  let source = null;
+  if (raw.source !== undefined && raw.source !== null) {
+    if (typeof raw.source !== 'object' || Array.isArray(raw.source)) {
+      throw new ChannelConfigError(`channels[${index}].source must be an object`);
+    }
+    const sourceType = String(raw.source.type ?? '').trim().toLowerCase();
+    if (sourceType !== 'openlist' && sourceType !== 'local') {
+      throw new ChannelConfigError(
+        `channels[${index}].source.type must be "openlist" or "local"`,
+      );
+    }
+    const rawSourcePath = String(raw.source.path ?? '').trim();
+    if (!rawSourcePath) {
+      throw new ChannelConfigError(`channels[${index}].source.path is required`);
+    }
+    source = {
+      type: sourceType,
+      path: sourceType === 'openlist'
+        ? normalizeOpenListPath(rawSourcePath)
+        : resolveAssetPath(baseDir, rawSourcePath),
+    };
   }
-  const sourceType = String(raw.source.type ?? '').trim().toLowerCase();
-  if (sourceType !== 'openlist' && sourceType !== 'local') {
-    throw new ChannelConfigError(
-      `channels[${index}].source.type must be "openlist" or "local"`,
-    );
-  }
-  const rawSourcePath = String(raw.source.path ?? '').trim();
-  if (!rawSourcePath) {
-    throw new ChannelConfigError(`channels[${index}].source.path is required`);
-  }
-  const sourcePath = sourceType === 'openlist'
-    ? normalizeOpenListPath(rawSourcePath)
-    : resolveAssetPath(baseDir, rawSourcePath);
 
   const rawDest = String(raw.dest ?? '').trim();
-  if (!rawDest) {
-    throw new ChannelConfigError(`channels[${index}].dest is required`);
+  let dest = null;
+  if (source) {
+    if (!rawDest) {
+      throw new ChannelConfigError(`channels[${index}].dest is required when source is set`);
+    }
+    dest = normalizeOpenListPath(rawDest);
+  } else if (rawDest) {
+    throw new ChannelConfigError(`channels[${index}].dest requires source`);
   }
-  const dest = normalizeOpenListPath(rawDest);
 
   const catalogPath = raw.catalog
     ? resolveAssetPath(baseDir, String(raw.catalog))
@@ -116,7 +127,7 @@ function normalizeChannel(raw, index, baseDir) {
   return {
     id,
     name,
-    source: { type: sourceType, path: sourcePath },
+    source,
     dest,
     catalogPath,
     statePath,
@@ -144,12 +155,10 @@ function normalizeChannel(raw, index, baseDir) {
 }
 
 /**
- * Read multi-channel config. Returns null when the default file is absent, which
- * keeps the existing single-channel env-driven behavior. An explicitly
- * configured CHANNELS_FILE that is missing is an error.
+ * Read the channel config. Both single-channel and multi-channel deployments use
+ * the same file. A single channel is simply a `channels` array with one item.
  */
 export async function loadChannelsConfig(env = process.env) {
-  const explicit = Boolean(env.CHANNELS_FILE);
   const filePath = path.resolve(env.CHANNELS_FILE || '/data/channels.json');
 
   let text;
@@ -157,10 +166,9 @@ export async function loadChannelsConfig(env = process.env) {
     text = await readFile(filePath, 'utf8');
   } catch (error) {
     if (error.code === 'ENOENT') {
-      if (explicit) {
-        throw new ChannelConfigError(`CHANNELS_FILE not found: ${filePath}`);
-      }
-      return null;
+      throw new ChannelConfigError(
+        `channels config not found: ${filePath}; create data/channels.json (see channels.example.json)`,
+      );
     }
     throw new ChannelConfigError(`cannot read channels config ${filePath}: ${error.message}`);
   }
@@ -190,10 +198,12 @@ export async function loadChannelsConfig(env = process.env) {
       throw new ChannelConfigError(`duplicate channel id: ${channel.id}`);
     }
     ids.add(channel.id);
-    if (dests.has(channel.dest)) {
-      throw new ChannelConfigError(`duplicate channel dest: ${channel.dest}`);
+    if (channel.dest) {
+      if (dests.has(channel.dest)) {
+        throw new ChannelConfigError(`duplicate channel dest: ${channel.dest}`);
+      }
+      dests.add(channel.dest);
     }
-    dests.add(channel.dest);
     if (catalogs.has(channel.catalogPath)) {
       throw new ChannelConfigError(`duplicate channel catalog: ${channel.catalogPath}`);
     }
@@ -211,6 +221,9 @@ export async function loadChannelsConfig(env = process.env) {
       throw new ChannelConfigError(`defaultChannel "${defaultChannel}" does not exist`);
     }
   }
+  if (!defaultChannel && channels.length === 1) {
+    defaultChannel = channels[0].id;
+  }
 
   return { filePath, channels, defaultChannel };
 }
@@ -223,7 +236,7 @@ export function channelRuntimeConfig(globalConfig, channel) {
     ...globalConfig,
     catalogPath: channel.catalogPath,
     segmentUrlTemplate: channel.segmentUrlTemplate ?? globalConfig.segmentUrlTemplate,
-    window: channel.window ?? globalConfig.window,
-    includeProgramDateTime: channel.includeProgramDateTime ?? globalConfig.includeProgramDateTime,
+    window: channel.window ?? 3,
+    includeProgramDateTime: channel.includeProgramDateTime ?? true,
   };
 }

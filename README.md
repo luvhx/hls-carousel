@@ -77,7 +77,6 @@ OUTPUT_BACKEND=openlist
 OPENLIST_URL=http://192.168.1.10:5244
 OPENLIST_TOKEN=你的 OpenList API 令牌
 SEGMENT_PUBLIC_BASE=http://192.168.1.10:5244/d
-INGEST_DEST=/channel
 SEGMENT_MODE=direct
 ```
 
@@ -89,53 +88,46 @@ SEGMENT_MODE=direct
 ```dotenv
 OUTPUT_BACKEND=local
 OUTPUT_DIR=/hls
-INGEST_DEST=/channel
 SEGMENT_PUBLIC_BASE=https://cdn.example.com
 SEGMENT_MODE=direct
 ```
 
 `./hls` 会挂载到容器的 `/hls`；你需要让 `https://cdn.example.com` 的内容根对应这个目录，
-或者 ingest 之后用 rclone/aws-cli 把 `./hls/channel/...` 同步到桶/CDN。
+或者 sync 之后用 rclone/aws-cli 把 `./hls/<dest>/...` 同步到桶/CDN。
 
-### 3. 生成并放置 HLS 分片
+### 3. 配置频道（channels.json）
 
-> 默认 compose 还包含常驻的 `sync` 服务。只启动 `docker compose up -d` 时，它会自动完成首次处理；
-> 本节命令用于手动触发、全量重建或排查问题。
-
-**源视频在本地**：放进 `./media/`（按文件名排序），然后：
+单频道和多频道都使用同一个文件：`./data/channels.json`（容器内 `/data/channels.json`）。
+**单频道就是 `channels` 数组里只有一项。**
 
 ```bash
-docker compose --profile tools run --rm ingest
+# 单频道
+cp channels.single.example.json data/channels.json
+
+# 或多频道
+cp channels.example.json data/channels.json
 ```
 
-**源视频在 OpenList**：
+单频道示例：
 
-```bash
-docker compose --profile tools run --rm ingest --openlist-input /115/videos
+```json
+{
+  "defaultChannel": "anime",
+  "channels": [
+    {
+      "id": "anime",
+      "name": "Anime",
+      "source": { "type": "openlist", "path": "/115/Media/Anime" },
+      "dest": "/115/hls/anime",
+      "hlsTime": 10,
+      "concurrency": 1
+    }
+  ]
+}
 ```
 
-`ingest` 会按输入顺序处理视频、生成 TS 分片，并：
-
-- `OUTPUT_BACKEND=openlist`：通过 OpenList API 上传到 `INGEST_DEST`；
-- `OUTPUT_BACKEND=local`：写到 `OUTPUT_DIR + INGEST_DEST`（默认 `./hls/channel/...`）。
-
-如果配置了 `SEGMENT_PUBLIC_BASE` 或 `SEGMENT_URL_TEMPLATE`，catalog 中会直接写入每个分片的完整 `url`；
-否则只写 `path`，由 channel 运行时再配置映射。
-
-常用参数：
-
-```bash
-# 每 10 秒一个分片（默认），并发 4
-docker compose --profile tools run --rm ingest --hls-time 10 --concurrency 4
-
-# 源文件无法直接复制封装时，自动改用 H.264/AAC
-docker compose --profile tools run --rm ingest --fallback-transcode
-
-# 自定义 URL 模板 / 频道名 / 起点
-docker compose --profile tools run --rm ingest \
-  --url-template 'https://cdn.example.com{path}' \
-  --channel-name "综合频道" --epoch 2026-01-01T00:00:00Z
-```
+字段和完整配置见下文“频道配置（channels.json）”。修改 `channels.json` 后需要重启
+`channel` 和 `sync`。
 
 ### 4. 启动频道
 
@@ -153,27 +145,28 @@ docker compose up -d
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 # 运行时同样追加 -f docker-compose.yml -f docker-compose.build.yml
-docker compose -f docker-compose.yml -f docker-compose.build.yml --profile tools run --rm ingest
+docker compose -f docker-compose.yml -f docker-compose.build.yml --profile tools run --rm sync-once
 ```
 
 ### 5. 用 VLC 播放
 
 ```bash
-vlc http://<宿主机>:7811/live.m3u8
+vlc http://<宿主机>:7811/<channel-id>/live.m3u8
 ```
 
-也可以打开 `http://<宿主机>:7811/` 查看当前节目、分片序号和可复制的频道地址。
+单频道或设置了 `defaultChannel` 时，也可以用 `/live.m3u8`。
+也可以打开 `http://<宿主机>:7811/` 查看所有频道和可复制的频道地址。
 用 ffmpeg 快速验证：
 
 ```bash
-ffmpeg -hide_banner -i http://<宿主机>:7811/live.m3u8 -t 10 -f null -
+ffmpeg -hide_banner -i http://<宿主机>:7811/<channel-id>/live.m3u8 -t 10 -f null -
 ```
 
-> 需要在一个端口下运行多个频道（例如 `/anime/live.m3u8`、`/movie/live.m3u8`）？见下文“多频道（一个端口）”。
+> 单频道与多频道使用同一套 `channels.json` 配置，详见下文“频道配置（channels.json）”。
 
 ## 自动同步（sync）
 
-compose 默认包含一个常驻的 `sync` 服务，周期性扫描源目录并做**增量同步**（多频道时逐个频道处理）：
+compose 默认包含一个常驻的 `sync` 服务，按 `channels.json` 逐个频道扫描源目录并做**增量同步**：
 
 ```bash
 docker compose logs -f sync
@@ -194,33 +187,41 @@ docker compose logs -f sync
 SYNC_INTERVAL=300
 ```
 
-增量状态保存在 `catalog.json.state.json`（例如 `/data/catalog.json.state.json`；多频道时每个频道各自一份）。
+增量状态保存在 `catalog.json.state.json`；每个频道各自一份。
 **如果从旧版本升级，第一次 sync 没有状态文件，会全量处理一次**；之后才进入增量。
 也可以手动执行：
 
 ```bash
-docker compose --profile tools run --rm ingest --incremental
+docker compose --profile tools run --rm sync-once
 ```
 
-多频道模式下的手动同步和 `--channel` 过滤见“多频道（一个端口）”一节。
+只同步某个频道：
+
+```bash
+docker compose --profile tools run --rm sync-once --once --channel anime
+```
 
 注意事项：
 
-- 手动 `ingest` 与 `sync` 不要同时运行，避免同时写同一批分片/catalog；
+- 手动 `sync-once`/`ingest` 与常驻 `sync` 不要同时运行，避免同时写同一批分片/catalog；
 - sync 成功替换 catalog 后，如果增删了视频，分片序号可能变化，建议让播放器重新打开频道；
 - 变更检测使用文件大小 + 修改时间，不计算内容哈希；文件内容变了但大小和修改时间都没变的情况不会被发现；
 - 删除视频只从节目单移除，不会自动删除 115/对象存储上的旧分片；
 - `OUTPUT_BACKEND=local` 时 sync 只负责写本地 `./hls`；如果还要把分片上传到 S3/CDN，仍需额外的同步/上传步骤；
-- 如果不需要自动同步，从 compose 中删除 `sync` 服务即可；`ingest` 工具仍然可以手动执行。
+- 如果不需要自动同步，从 compose 中删除 `sync` 服务即可；`sync-once` 工具仍然可以手动执行。
 
-## 多频道（一个端口）
+## 频道配置（channels.json）
 
-从 v2.2.0 起，一个 channel 进程可以在同一个端口下提供多个频道。默认读取
-`/data/channels.json`（也可用 `CHANNELS_FILE` 指定）。文件存在时启用多频道模式；
-文件不存在时保持原有的单频道 `/live.m3u8` 行为。
+单频道和多频道都读取同一个 `/data/channels.json`（也可用 `CHANNELS_FILE` 指定）。
+**单频道就是 `channels` 数组里只有一项。** 单频道的 `CATALOG_PATH`、`CHANNEL_NAME`、
+`INGEST_*` 环境变量已移除，频道定义全部写在 JSON 里。
 
-把 [channels.example.json](channels.example.json) 复制到 `./data/channels.json` 后修改，
-例如：
+```bash
+cp channels.single.example.json data/channels.json   # 单频道
+cp channels.example.json data/channels.json          # 多频道
+```
+
+多频道示例：
 
 ```json
 {
@@ -244,18 +245,24 @@ docker compose --profile tools run --rm ingest --incremental
 }
 ```
 
+单频道只有一个 channel 且未显式设置 `defaultChannel` 时，会自动把它设为默认频道，
+因此根路径 `/live.m3u8` 也可以播放。
+
+不写 `source`/`dest` 的频道被视为“手动 catalog 频道”：channel 只读取它的 `catalog`，
+`sync` 会自动跳过它。已有 HLS 分片或外部工具生成 catalog 时使用这种方式。
+
 字段：
 
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
 | `id` | 是 | URL 路径名，只能是小写 `a-z`、`0-9`、`-`、`_`，必须唯一；不能是 `healthz`、`api`、`s` 等保留路径 |
-| `name` | 否 | 显示名；同时作为该频道 ingest 的 `CHANNEL_NAME` |
-| `source.type` | 是 | `openlist` 或 `local` |
-| `source.path` | 是 | OpenList 目录/文件路径，或容器内本地路径；本地相对路径按 `channels.json` 所在目录解析 |
-| `dest` | 是 | 输出目标路径（OpenList 路径或 local 的 `OUTPUT_DIR` 相对路径），必须唯一 |
+| `name` | 否 | 频道显示名；同时写入该频道 catalog 的 `channelName` |
+| `source.type` | 否 | `openlist` 或 `local`；写了 `source` 时必填 |
+| `source.path` | 否 | OpenList 目录/文件路径，或容器内本地路径；本地相对路径按 `channels.json` 所在目录解析 |
+| `dest` | 否 | 输出目标路径（OpenList 路径或 local 的 `OUTPUT_DIR` 相对路径），必须唯一；写了 `source` 时必填 |
 | `catalog` | 否 | catalog 路径；默认 `/data/channels/<id>/catalog.json` |
 | `state` | 否 | 增量状态文件；默认 `<catalog>.state.json` |
-| `hlsTime` / `concurrency` | 否 | 覆盖该频道的 `HLS_TIME` / `INGEST_CONCURRENCY` |
+| `hlsTime` / `concurrency` | 否 | 该频道的分片时长（秒）/ 上传并发（1~16） |
 | `epoch` | 否 | 该频道的时间轴起点 |
 | `transcode` / `fallbackTranscode` | 否 | 覆盖该频道的转码策略 |
 | `segmentUrlTemplate` | 否 | 覆盖该频道的分片 URL 模板 |
@@ -268,13 +275,10 @@ docker compose --profile tools run --rm ingest --incremental
 - `OPENLIST_URL` / Token / 用户名密码 / UA；
 - `OUTPUT_BACKEND`、`OUTPUT_DIR`；
 - `SEGMENT_PUBLIC_BASE` / `SEGMENT_URL_TEMPLATE`（作为各频道默认值）；
-- `HLS_TIME`、`INGEST_CONCURRENCY`、`HLS_WINDOW` 等（频道未覆盖时使用）；
-- `CHANNEL_EPOCH`（频道未设置 `epoch` 时使用）；
 - `SYNC_INTERVAL`。
 
-启用多频道后，单频道的 `CATALOG_PATH`、`CHANNEL_NAME`、
-`INGEST_INPUT`、`INGEST_OPENLIST_INPUT`、`INGEST_DEST` 不再作为频道路由依据，
-请改用 `channels.json` 里的 `catalog`、`name`、`source`、`dest`。
+每个频道自己的 `hlsTime`、`concurrency`、`epoch`、`transcode`、`fallbackTranscode`、
+`window`、`includeProgramDateTime`、`segmentUrlTemplate` 写在 `channels.json` 对应的频道项里。
 
 ### URL
 
@@ -285,16 +289,16 @@ http://<host>:7811/anime/live.m3u8          频道播放列表
 http://<host>:7811/anime/healthz            频道健康状态
 http://<host>:7811/anime/api/now            当前节目 JSON
 http://<host>:7811/anime/s/<id>.ts          redirect 模式换链
-http://<host>:7811/live.m3u8                defaultChannel（若设置）
+http://<host>:7811/live.m3u8                defaultChannel（单频道自动默认）
 http://<host>:7811/healthz                  所有频道的聚合状态
 ```
 
 根 `/healthz` 在至少一个频道可用时返回 200，并列出每个频道的状态；单个频道自己的
 `/<id>/healthz` 在该频道 catalog 尚未生成时返回 503。
 
-### 多频道同步
+### 频道同步
 
-`sync` 服务现在运行 `node src/sync.js`，启动后按 `channels.json` 顺序依次同步各频道，
+`sync` 服务运行 `node src/sync.js`，启动后按 `channels.json` 顺序依次同步所有频道，
 每个频道都是独立的 catalog/state，互不影响：
 
 ```bash
@@ -303,25 +307,27 @@ docker compose logs -f sync
 
 - 每个频道第一次同步没有 state 时都做全量；
 - 之后只处理新增/修改的视频；
+- 没有 `source` 的手动 catalog 频道会被跳过，不会改动它的 catalog；
 - 某个频道失败不会阻止其他频道继续同步；
-- 多个频道同时首次全量会串行处理，115 场景建议每个频道 `INGEST_CONCURRENCY=1`；
+- 多个频道首次全量会串行处理，115 场景建议每个频道 `concurrency: 1`；
 - 修改 `channels.json` 后需要重启 `channel` 和 `sync` 容器才能生效（catalog 本身仍会自动热加载）。
 
-手动触发一轮同步（会使用 `channels.json`）：
+手动触发一轮所有频道同步：
 
 ```bash
-docker compose run --rm --entrypoint node sync src/sync.js --once
+docker compose --profile tools run --rm sync-once
 ```
 
 只同步某个频道：
 
 ```bash
-docker compose run --rm --entrypoint node sync src/sync.js --once --channel anime
+docker compose --profile tools run --rm sync-once --once --channel anime
 ```
 
 > 上述手动命令与常驻 `sync` 同时运行可能同时写同一批分片；使用前建议先停止 `sync` 服务。
 
-多频道模式下，`ingest` 工具服务仍然只读取单频道环境变量；多频道请使用 `sync.js`。
+`ingest` CLI 仍保留用于开发或特殊参数场景；compose 中不再提供单频道 `ingest` 服务，
+常规同步请使用 `sync-once`。
 每个频道的源目录和 `dest` 必须彼此独立，并且不要把任何 HLS 输出目录放进另一个频道的源目录。
 
 ## 预构建镜像
@@ -348,11 +354,11 @@ docker buildx imagetools inspect ghcr.io/luvhx/hls-carousel:latest
 | `latest` | main 分支最新构建 |
 | `main` | main 分支构建 |
 | `sha-<短 SHA>` | 特定提交 |
-| `v2.x.y` / `2.x.y` / `2.x` | 版本标签（由 tag 构建产生，当前为 `v2.2.0` / `2.2.0` / `2.2`） |
+| `v3.x.y` / `3.x.y` / `3.x` | 版本标签（由 tag 构建产生，当前为 `v3.0.0` / `3.0.0` / `3.0`） |
 
 镜像包地址：[github.com/users/luvhx/packages/container/package/hls-carousel](https://github.com/users/luvhx/packages/container/package/hls-carousel)。
 
-`docker-compose.yml` 默认使用 `latest`；想固定版本可设置 `IMAGE=ghcr.io/luvhx/hls-carousel:2.0.0`。
+`docker-compose.yml` 默认使用 `latest`；想固定版本可设置 `IMAGE=ghcr.io/luvhx/hls-carousel:3.0.0`。
 
 ## 三种典型接法
 
@@ -361,7 +367,7 @@ docker buildx imagetools inspect ghcr.io/luvhx/hls-carousel:latest
 1. OpenList 挂载目标存储（115、123、阿里、百度、夸克、OneDrive、WebDAV 等都可以）。
 2. 确保目标存储的 **302 直连**开启：分片 URL 请求 `/d/...` 返回 `302 Location: ...`。
 3. `OUTPUT_BACKEND=openlist`，`SEGMENT_PUBLIC_BASE=<OpenList 对外地址>/d`。
-4. ingest 上传分片；channel 的 m3u8 里分片 URL 是 `${SEGMENT_PUBLIC_BASE}${path}`，
+4. sync/ingest 上传分片；channel 的 m3u8 里分片 URL 是 `${SEGMENT_PUBLIC_BASE}${path}`，
    由 OpenList 302 到存储/CDN。
 5. 如果 OpenList 开了签名/登录保护，使用 `SEGMENT_MODE=redirect`。
 
@@ -372,12 +378,11 @@ OpenList 本身支持很多存储，所以这一条已经覆盖大量网盘。
 ```dotenv
 OUTPUT_BACKEND=local
 OUTPUT_DIR=/hls
-INGEST_DEST=/channel
 SEGMENT_PUBLIC_BASE=https://cdn.example.com
 ```
 
-ingest 把分片写到 `./hls/channel/...`，同时 catalog 里写入
-`https://cdn.example.com/channel/...`。
+sync 把分片写到 `./hls/<dest>/...`（`dest` 在各频道的 `channels.json` 里），同时 catalog 里写入
+`https://cdn.example.com/<dest>/...`。
 
 把这个目录对外提供的方式任选：
 
@@ -390,7 +395,24 @@ ingest 把分片写到 `./hls/channel/...`，同时 catalog 里写入
 
 ### C. 已有 HLS 分片或自定义上传
 
-不需要运行 ingest。把分片上传到任意 HTTP 地址，然后写一个 catalog：
+不需要运行 sync。把分片上传到任意 HTTP 地址，然后写一个 catalog：
+
+`data/channels.json` 中的频道项不写 `source`/`dest`（sync 会跳过该频道）：
+
+```json
+{
+  "defaultChannel": "custom",
+  "channels": [
+    {
+      "id": "custom",
+      "name": "Custom",
+      "catalog": "/data/channels/custom/catalog.json"
+    }
+  ]
+}
+```
+
+把 catalog 写到上面的 `catalog` 路径：
 
 ```json
 {
@@ -467,31 +489,23 @@ OPENLIST_TOKEN=...
 | `APP_PORT` | `7811` | 宿主机端口 |
 | `TZ` | `Asia/Shanghai` | 容器时区 |
 | `IMAGE` | `ghcr.io/luvhx/hls-carousel:latest` | 镜像地址 |
-| `CATALOG_PATH` | `/data/catalog.json` | catalog 位置（容器内） |
-| `CHANNELS_FILE` | `/data/channels.json` | 多频道配置；文件存在时启用多频道，忽略单频道 `CATALOG_PATH` 等 |
-| `HLS_WINDOW` | `3` | live m3u8 保留最近几个分片（2~20） |
+| `CHANNELS_FILE` | `/data/channels.json` | 频道配置文件；单频道和多频道都用它 |
 | `SEGMENT_MODE` | `direct` | `direct` 或 `redirect` |
 | `SEGMENT_PUBLIC_BASE` | 无 | 分片 path 的 URL 前缀；也用于 ingest 写 `url` |
 | `SEGMENT_URL_TEMPLATE` | 无 | 完整模板，必须含 `{path}`；优先于 base |
-| `INCLUDE_PROGRAM_DATE_TIME` | `true` | 是否写 `EXT-X-PROGRAM-DATE-TIME` |
 | `SEGMENT_LINK_TTL` | `300` | redirect 模式直链缓存秒数；会尊重链接自身 `t/exp` |
 | `OUTPUT_BACKEND` | 自动 | `openlist` 或 `local`；自动规则：有 `OPENLIST_URL` 用 openlist，否则 local |
-| `INGEST_DEST` | `/channel` | 输出路径：OpenList 路径，或 local 时的 OUTPUT_DIR 相对路径 / URL 路径 |
 | `OUTPUT_DIR` | `/hls` | local 输出根目录（容器内） |
 | `OPENLIST_URL` | 无 | OpenList API 地址（仅使用 OpenList 输入/输出或 redirect 时需要） |
 | `OPENLIST_TOKEN` | 无 | OpenList API 令牌 |
 | `OPENLIST_USERNAME` / `OPENLIST_PASSWORD` | 无 | 不填令牌时自动登录 |
 | `OPENLIST_USER_AGENT` | `hls-carousel/1.0` | 调 OpenList API 的 UA |
-| `INGEST_INPUT` | `/media` | 本地源视频目录 |
-| `INGEST_OPENLIST_INPUT` | 无 | OpenList 源目录；设置后优先于本地输入 |
-| `HLS_TIME` | `10` | 目标分片时长（秒） |
-| `INGEST_CONCURRENCY` | `4` | 上传/写入并发（1~16） |
 | `SYNC_INTERVAL` | `300` | 自动同步间隔（秒，最少 30） |
-| `SYNC_STATE_PATH` | `<catalog>.state.json` | 增量状态文件路径；一般不需要改 |
-| `CHANNEL_NAME` | `HLS Carousel` | 频道名 |
-| `CHANNEL_EPOCH` | 首次为当前时间 | 时间轴起点（ISO 时间） |
-| `INGEST_TRANSCODE` | `false` | 强制重新编码 H.264/AAC |
-| `INGEST_FALLBACK_TRANSCODE` | `false` | 直接复制失败时自动重新编码 |
+
+频道的 `source`、`dest`、`name`、`catalog`、`state`、`hlsTime`、`concurrency`、
+`epoch`、`transcode`、`fallbackTranscode`、`window`、`includeProgramDateTime`、
+`segmentUrlTemplate` 都写在 `channels.json`，不放在 `.env`。
+`ingest` CLI 仍支持自己的 `--input`、`--dest`、`--hls-time` 等参数，仅用于开发或特殊场景。
 
 旧版本兼容：
 
@@ -529,7 +543,7 @@ OPENLIST_TOKEN=...
   [115driver #104](https://github.com/SheltonZhu/115driver/issues/104)、
   [PR #105](https://github.com/SheltonZhu/115driver/pull/105)。
   `hls-carousel` v2.0.2 起会对这类 `code=500` 响应自动重试（指数退避）；如果仍频繁失败，
-  请把 `INGEST_CONCURRENCY` 设为 1~2，并更新到包含 115driver #105 修复的 OpenList 构建
+  请把频道 JSON 里的 `concurrency` 设为 1~2，并更新到包含 115driver #105 修复的 OpenList 构建
   （OpenList v4.2.10 使用的仍是 v1.3.5），或改用 115 Open 驱动。
 - 以上 UA / `f` / Cookie 说明仅针对 115；其他存储按该平台自己的直链规则处理。
 
@@ -537,8 +551,8 @@ OPENLIST_TOKEN=...
 
 - 这是 **HLS 伪直播**：没有推流机，所有分片事先放在存储上；服务器只按时间轴出节目单。
 - 不同播放器对 live edge 的处理不同，通常有 **1~2 个分片**的启动差异；不是帧级同步。
-  分片越小（`HLS_TIME` 越小），加入越快，但文件数量和取链次数越多。
-- `HLS_WINDOW` 控制窗口大小；越大启动越稳，但观众之间的启动差异可能越大。
+  分片越小（`hlsTime` 越小），加入越快，但文件数量和取链次数越多。
+- 频道的 `window` 控制窗口大小；越大启动越稳，但观众之间的启动差异可能越大。
 - 不同视频之间、循环回到片头时会插入 `EXT-X-DISCONTINUITY`；不同编码/分辨率混排时，个别播放器可能短暂花屏。
 - 浏览器里的 `hls.js` 不能直接使用：如果分片来自无 CORS 头的存储（如 115 CDN），浏览器 XHR 会被拦。
   原生 VLC / Kodi / ffmpeg / ExoPlayer / IPTV 播放器不受这个限制。
@@ -546,48 +560,47 @@ OPENLIST_TOKEN=...
 
 ## 更新节目
 
-默认由 `sync` 自动增量更新；手动 `ingest` 会全量重建，`ingest --incremental` 则手动触发一次增量同步。
-成功后会自动替换对应频道的 catalog，channel 自动热加载。多频道时每个频道是
-`data/channels/<id>/catalog.json`（或 `channels.json` 里指定的路径）。
+默认由 `sync` 自动增量更新；`sync-once` 可手动触发一轮。成功后会自动替换对应频道的 catalog，
+channel 自动热加载。每个频道默认是 `data/channels/<id>/catalog.json`（或 `channels.json` 里指定的路径）。
 
 - 相同的源文件集合和相同 `epoch` 时，时间轴连续；增删/重排视频后分片序号会变化，建议重新打开播放器。
-- `ingest` 默认沿用已有 catalog 的 `epoch`；需要重新开始就传 `--epoch`。
+- 频道默认沿用已有 catalog 的 `epoch`；需要重新开始可以在 `channels.json` 里设置新的 `epoch`。
 - 旧的分片文件不会自动删除。确认新目录工作正常后，手动清理不再引用的旧视频目录。
-- 如果使用对象存储/CDN，记得在 ingest 之后同步 `./hls` 或重新上传。
+- 如果使用对象存储/CDN，记得在 sync 之后同步 `./hls` 或重新上传。
 
 ## 规模与风控
 
 - direct 模式由播放器直接访问你的存储/CDN；OpenList `redirect` 模式会按 UA 缓存换链，减少上游 API 请求。
-- 如果每个观众都触发上游换链（例如 OpenList 直连模式），观众数和分片数会放大上游请求量；可以增大 `HLS_TIME`，
+- 如果每个观众都触发上游换链（例如 OpenList 直连模式），观众数和分片数会放大上游请求量；可以增大频道的 `hlsTime`，
   或把分片放到 CDN/对象存储，或使用 redirect 缓存。
 - 网盘类的直链通常受账号级限速/风控约束，不适合公开大规模分发；大规模请用对象存储/CDN 或真正推流。
 
 ## 已知限制
 
 - `ingest` 只保留源文件的第一个视频流和第一个音频流，丢弃字幕、附件和其他音轨。
-- `-c copy` 依赖源编码能直接封装进 MPEG-TS；不兼容时请用 `--fallback-transcode` 或 `--transcode`。
-  直接复制只能在源关键帧处切分；GOP 很长时分片会远大于 `HLS_TIME`，ingest 会警告。
-- 手机竖拍视频的旋转元数据在 TS 直复制时可能丢失；需要方向正确时用 `--transcode`。
+- `-c copy` 依赖源编码能直接封装进 MPEG-TS；不兼容时请在频道配置里设置 `fallbackTranscode` 或 `transcode`。
+  直接复制只能在源关键帧处切分；GOP 很长时分片会远大于 `hlsTime`，ingest 会警告。
+- 手机竖拍视频的旋转元数据在 TS 直复制时可能丢失；需要方向正确时设置 `transcode: true`。
 - local 输出只是把分片写到目录，**不包含 Web 服务器**；需要你自己暴露为 URL。
 - 不提供内置登录/鉴权。私有频道请用反代认证；`redirect` 模式的 `/s/` 请求也要带凭证。
 - 不提供一次性登录/Token 管理；使用私有平台时请确保分片 URL 长期有效，或使用本服务的 redirect/自定义换链。
-- 多频道共享全局 `SEGMENT_MODE`、OpenList 连接和 `OUTPUT_BACKEND`；暂不支持每个频道使用不同 OpenList 账号或不同取链模式。
+- 所有频道共享全局 `SEGMENT_MODE`、OpenList 连接和 `OUTPUT_BACKEND`；暂不支持每个频道使用不同 OpenList 账号或不同取链模式。
 - 修改 `channels.json` 后需要重启 `channel` 和 `sync`；catalog 文件本身仍会自动热加载。
 
 ## 接口
 
 | 路径 | 说明 |
 | --- | --- |
-| `/live.m3u8`（别名 `/index.m3u8`、`/channel.m3u8`） | 单频道播放列表；多频道时只有设置了 `defaultChannel` 才有 |
-| `/` | 单频道：当前节目预览页；多频道：频道列表页 |
-| `/healthz` | 单频道健康检查；多频道：聚合状态（至少一个频道有 catalog 时 200） |
-| `/api/now` | 单频道当前节目；多频道：所有频道的当前节目 |
-| `/s/<id>.ts` | 单频道 `redirect` 模式换链 |
-| `/<channel-id>/live.m3u8`（别名 `index.m3u8`、`channel.m3u8`） | 多频道播放列表 |
-| `/<channel-id>/` | 多频道频道预览页 |
+| `/` | 频道列表页 |
+| `/<channel-id>/` | 频道预览页 |
+| `/<channel-id>/live.m3u8`（别名 `index.m3u8`、`channel.m3u8`） | 频道播放列表 |
 | `/<channel-id>/healthz` | 该频道健康检查（无 catalog 时 503） |
 | `/<channel-id>/api/now` | 该频道当前节目 |
-| `/<channel-id>/s/<id>.ts` | 多频道 `redirect` 模式换链 |
+| `/<channel-id>/s/<id>.ts` | 该频道 `redirect` 模式换链 |
+| `/live.m3u8`（别名 `/index.m3u8`、`/channel.m3u8`） | `defaultChannel`；单频道时自动指向唯一频道 |
+| `/s/<id>.ts` | 默认频道 `redirect` 模式换链 |
+| `/healthz` | 所有频道的聚合状态（至少一个频道有 catalog 时 200） |
+| `/api/now` | 所有频道的当前节目 |
 
 ## 反向代理
 
@@ -609,7 +622,7 @@ location / {
 不要改写 `User-Agent`（OpenList/115 场景可能需要 UA 一致）。`redirect` 模式的 `s/<id>.ts` 是相对地址，
 放在反代子路径下也能工作。
 
-多频道模式下，`/<channel-id>/` 已经是根路径下的原生路径；如果前面还有一层外部前缀（例如把
+频道模式下，`/<channel-id>/` 已经是根路径下的原生路径；如果前面还有一层外部前缀（例如把
 `/iptv/anime/` 反代到服务的 `/anime/`），需要改写或在代理里处理，服务本身不读取外部路径前缀。
 
 ## 开发与测试
@@ -618,7 +631,7 @@ location / {
 
 ```bash
 npm test                         # 单元测试 + 真实 ffmpeg 端到端测试
-npm start                        # 启动 channel（先准备好 catalog）
+npm start                        # 启动 channel（需要 CHANNELS_FILE，默认 /data/channels.json）
 node src/ingest.js --help
 node src/sync.js --help
 ```
@@ -630,7 +643,7 @@ node src/sync.js --help
 - local 输出 + catalog 自带 URL，不依赖 OpenList；
 - redirect 模式按 UA 换链并缓存。
 - 增量同步：未变化跳过、新增处理、删除从 catalog 移除。
-- 多频道：一个 HTTP 服务按 `/<channel>/` 路由多个 catalog，`sync` 一次处理多个频道。
+- 频道：一个 HTTP 服务按 `/<channel>/` 路由多个 catalog，`sync` 一次处理多个频道。
 
 没有 ffmpeg 时端到端测试会跳过；可用 `FFMPEG_PATH=/path/to/ffmpeg npm test`。
 
@@ -639,14 +652,15 @@ node src/sync.js --help
 ```text
 src/index.js       channel 入口
 src/server.js      HTTP 服务、redirect 换链与缓存、URL 模板
-src/channels.js    多频道配置读取与校验
+src/channels.js    频道配置读取与校验
 src/schedule.js    时间轴、live playlist 生成
 src/catalog.js     catalog 校验与热加载
 src/ingest.js      扫描/下载/ffmpeg 切片/写入 local 或 OpenList；--incremental 增量
-src/sync.js        多频道/单频道常驻增量同步入口
+src/sync.js        频道常驻增量同步入口
 src/openlist.js    OpenList/AList API 客户端（可选集成）
 src/hls.js         ffmpeg 产物 m3u8 解析
 channels.example.json  多频道配置示例
+channels.single.example.json  单频道配置示例
 test/              单元测试、mock OpenList、静态文件、真实 ffmpeg 播放测试
 ```
 

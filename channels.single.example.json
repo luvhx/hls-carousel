@@ -1,0 +1,16 @@
+{
+  "defaultChannel": "anime",
+  "channels": [
+    {
+      "id": "anime",
+      "name": "Anime",
+      "source": {
+        "type": "openlist",
+        "path": "/115/Media/Anime"
+      },
+      "dest": "/115/hls/anime",
+      "hlsTime": 10,
+      "concurrency": 1
+    }
+  ]
+}

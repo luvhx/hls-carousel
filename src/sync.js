@@ -23,7 +23,7 @@ const USAGE = `hls-carousel sync
   --channel <id>         只同步 channels.json 中指定 id 的频道
   -h, --help             显示帮助
 
-没有 /data/channels.json（或 CHANNELS_FILE 指定的文件）时，按原有单频道环境变量工作。
+频道定义来自 /data/channels.json（或 CHANNELS_FILE 指定的文件）。
 `;
 
 function parseCli() {
@@ -73,12 +73,17 @@ function buildChannelJob(channel) {
     // env variables leak into a per-channel ingest run.
     INGEST_INPUT: '',
     INGEST_OPENLIST_INPUT: '',
+    HLS_TIME: channel.hlsTime !== null ? String(channel.hlsTime) : '10',
+    INGEST_CONCURRENCY: channel.concurrency !== null ? String(channel.concurrency) : '4',
+    INGEST_TRANSCODE: channel.transcode !== null ? String(channel.transcode) : 'false',
+    INGEST_FALLBACK_TRANSCODE: channel.fallbackTranscode !== null
+      ? String(channel.fallbackTranscode)
+      : 'false',
   };
-  if (channel.transcode !== null) {
-    env.INGEST_TRANSCODE = String(channel.transcode);
-  }
-  if (channel.fallbackTranscode !== null) {
-    env.INGEST_FALLBACK_TRANSCODE = String(channel.fallbackTranscode);
+  if (channel.epoch) {
+    env.CHANNEL_EPOCH = channel.epoch;
+  } else {
+    delete env.CHANNEL_EPOCH;
   }
 
   return {
@@ -136,35 +141,23 @@ async function main() {
     throw error;
   }
 
-  let jobs;
-  if (channelsConfig) {
-    let channels = channelsConfig.channels;
-    if (values.channel) {
-      channels = channels.filter((channel) => channel.id === values.channel);
-      if (channels.length === 0) {
-        logger.error(`channel not found: ${values.channel}`);
-        process.exitCode = 1;
-        return;
-      }
-    }
-    jobs = channels.map((channel) => buildChannelJob(channel));
-    logger.info(
-      `multi-channel sync: ${jobs.map((job) => job.id).join(', ')} `
-      + `(interval ${Math.round(syncIntervalMs() / 1000)}s)`,
-    );
-  } else {
-    if (values.channel) {
-      logger.error('--channel requires a channels config file (CHANNELS_FILE / /data/channels.json)');
+  let channels = channelsConfig.channels;
+  if (values.channel) {
+    channels = channels.filter((channel) => channel.id === values.channel);
+    if (channels.length === 0) {
+      logger.error(`channel not found: ${values.channel}`);
       process.exitCode = 1;
       return;
     }
-    jobs = [{
-      id: null,
-      label: null,
-      args: ['--incremental'],
-      env: { ...process.env },
-    }];
-    logger.info(`single-channel sync (interval ${Math.round(syncIntervalMs() / 1000)}s)`);
+  }
+  const jobs = channels.filter((channel) => channel.source).map((channel) => buildChannelJob(channel));
+  if (jobs.length === 0) {
+    logger.info('no syncable channels (channels without source are manual-catalog channels)');
+  } else {
+    logger.info(
+      `channel sync: ${jobs.map((job) => job.id).join(', ')} `
+      + `(interval ${Math.round(syncIntervalMs() / 1000)}s)`,
+    );
   }
 
   const current = { stopping: false, child: null };

@@ -96,6 +96,11 @@ test('rejects invalid channel configs', async (t) => {
     ],
   });
   await expectInvalid({
+    channels: [
+      { id: 'a', dest: '/hls/a' },
+    ],
+  });
+  await expectInvalid({
     defaultChannel: 'nope',
     channels: [
       { id: 'a', source: { type: 'openlist', path: '/a' }, dest: '/hls/a' },
@@ -122,6 +127,41 @@ test('rejects invalid channel configs', async (t) => {
     loadChannelsConfig({ CHANNELS_FILE: path.join(workDir, 'missing.json') }),
     ChannelConfigError,
   );
+});
+
+test('a single channel config automatically becomes the default channel', async (t) => {
+  const workDir = await mkdtemp(path.join(os.tmpdir(), 'hls-carousel-single-channel-'));
+  t.after(() => rm(workDir, { recursive: true, force: true }));
+  const filePath = path.join(workDir, 'channels.json');
+  await writeFile(filePath, JSON.stringify({
+    channels: [{
+      id: 'only',
+      source: { type: 'openlist', path: '/115/only' },
+      dest: '/hls/only',
+    }],
+  }));
+
+  const config = await loadChannelsConfig({ CHANNELS_FILE: filePath });
+  assert.equal(config.channels.length, 1);
+  assert.equal(config.defaultChannel, 'only');
+});
+
+test('a channel without source is treated as a manual-catalog channel', async (t) => {
+  const workDir = await mkdtemp(path.join(os.tmpdir(), 'hls-carousel-manual-channel-'));
+  t.after(() => rm(workDir, { recursive: true, force: true }));
+  const filePath = path.join(workDir, 'channels.json');
+  await writeFile(filePath, JSON.stringify({
+    channels: [{
+      id: 'custom',
+      name: 'Custom',
+      catalog: 'custom-catalog.json',
+    }],
+  }));
+
+  const config = await loadChannelsConfig({ CHANNELS_FILE: filePath });
+  assert.equal(config.channels[0].source, null);
+  assert.equal(config.channels[0].dest, null);
+  assert.equal(config.channels[0].catalogPath, path.join(workDir, 'custom-catalog.json'));
 });
 
 test('serves multiple channels from one HTTP server', async (t) => {

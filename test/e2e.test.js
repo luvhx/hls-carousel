@@ -527,6 +527,11 @@ test('sync.js processes multiple configured channels in one run', {
         hlsTime: 2,
         concurrency: 2,
       },
+      {
+        id: 'manual',
+        name: 'Manual Catalog',
+        catalog: path.join(workDir, 'manual.json'),
+      },
     ],
   }));
 
@@ -558,4 +563,5 @@ test('sync.js processes multiple configured channels in one run', {
   assert.equal(two.segments.some((segment) => segment.path.startsWith('/two/')), true);
   assert.equal(one.segments[0].url.startsWith('https://cdn.example.com/one/'), true);
   assert.equal(two.segments[0].url.startsWith('https://cdn.example.com/two/'), true);
+  await assert.rejects(readFile(path.join(workDir, 'manual.json')));
 });
