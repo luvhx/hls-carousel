@@ -14,3 +14,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+
+  sync:
+    image: hls-carousel:local
+    build:
+      context: .
+      dockerfile: Dockerfile

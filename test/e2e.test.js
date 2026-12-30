@@ -1,6 +1,13 @@
 import { spawn, spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  unlink,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -399,4 +406,84 @@ test('local output backend + catalog URL fields work without OpenList', {
     '-',
   ], { timeout: 60_000 });
   assert.equal(playback.status, 0, `ffmpeg HLS playback failed:\n${playback.stderr}`);
+});
+
+test('incremental sync processes only added/changed videos and drops removed ones', {
+  timeout: 180_000,
+}, async (t) => {
+  if (!ffmpegAvailable()) {
+    t.skip('ffmpeg is not available; set FFMPEG_PATH or install ffmpeg');
+    return;
+  }
+
+  const workDir = await mkdtemp(path.join(os.tmpdir(), 'hls-carousel-incremental-'));
+  const mediaDir = path.join(workDir, 'media');
+  const catalogPath = path.join(workDir, 'catalog.json');
+  await mkdir(mediaDir, { recursive: true });
+
+  const mock = await startMockOpenList({ token: 'incremental-token' });
+  t.after(async () => {
+    await mock.close();
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  generateTestVideo(path.join(mediaDir, '01-first.mp4'), 440);
+  generateTestVideo(path.join(mediaDir, '02-second.mp4'), 550);
+
+  const runIngest = (extra = []) => runCommand(process.execPath, [
+    path.join(ROOT, 'src/ingest.js'),
+    '--input', mediaDir,
+    '--dest', '/hls/inc',
+    '--catalog', catalogPath,
+    '--hls-time', '2',
+    '--concurrency', '2',
+    ...extra,
+  ], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      OPENLIST_URL: mock.url,
+      OPENLIST_TOKEN: mock.token,
+      OPENLIST_USERNAME: '',
+      OPENLIST_PASSWORD: '',
+      OPENLIST_PUBLIC_BASE: '',
+      SEGMENT_PUBLIC_BASE: `${mock.url}/d`,
+      OUTPUT_BACKEND: 'openlist',
+      FFMPEG_PATH: FFMPEG,
+    },
+    timeout: 120_000,
+  });
+
+  const first = await runIngest();
+  assert.equal(first.status, 0, `initial ingest failed\n${first.stdout}\n${first.stderr}`);
+  const uploadsAfterFirst = mock.stats.uploads;
+  assert.equal(uploadsAfterFirst > 0, true);
+  const firstCatalog = JSON.parse(await readFile(catalogPath, 'utf8'));
+  const firstVideo = firstCatalog.segments.find((segment) => segment.title === '01-first').video;
+  assert.equal(firstCatalog.segments.length > 0, true);
+  await readFile(`${catalogPath}.state.json`, 'utf8'); // state file exists
+  const catalogStatBeforeNoChange = await stat(catalogPath);
+  const stateStatBeforeNoChange = await stat(`${catalogPath}.state.json`);
+
+  const noChange = await runIngest(['--incremental']);
+  assert.equal(noChange.status, 0, `no-change incremental failed\n${noChange.stdout}\n${noChange.stderr}`);
+  assert.equal(mock.stats.uploads, uploadsAfterFirst, 'unchanged videos must not be re-uploaded');
+  assert.equal((await stat(catalogPath)).mtimeMs, catalogStatBeforeNoChange.mtimeMs);
+  assert.equal((await stat(`${catalogPath}.state.json`)).mtimeMs, stateStatBeforeNoChange.mtimeMs);
+
+  generateTestVideo(path.join(mediaDir, '03-third.mp4'), 660);
+  const added = await runIngest(['--incremental']);
+  assert.equal(added.status, 0, `add incremental failed\n${added.stdout}\n${added.stderr}`);
+  assert.equal(mock.stats.uploads > uploadsAfterFirst, true, 'the new video must be processed');
+  const afterAdd = JSON.parse(await readFile(catalogPath, 'utf8'));
+  assert.equal(new Set(afterAdd.segments.map((segment) => segment.video)).size, 3);
+  const uploadsAfterAdd = mock.stats.uploads;
+
+  await unlink(path.join(mediaDir, '01-first.mp4'));
+  const removed = await runIngest(['--incremental']);
+  assert.equal(removed.status, 0, `remove incremental failed\n${removed.stdout}\n${removed.stderr}`);
+  assert.equal(mock.stats.uploads, uploadsAfterAdd, 'removing a video must not upload anything');
+  const afterRemove = JSON.parse(await readFile(catalogPath, 'utf8'));
+  assert.equal(new Set(afterRemove.segments.map((segment) => segment.video)).size, 2);
+  assert.equal(afterRemove.segments.some((segment) => segment.video === firstVideo), false);
 });

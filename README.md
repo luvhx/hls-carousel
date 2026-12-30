@@ -10,7 +10,7 @@ VLC、Kodi、IPTV 等播放器只打开一个 `live.m3u8`；所有观众按服�
 播放器 ── GET /live.m3u8 ───────────────> channel（本服务，只返回几 KB 节目单）
 播放器 ── GET <分片 URL> ───────────────> 你的直链存储/CDN/OpenList/Nginx ──> 播放器
                                                         ▲
-                           ingest 一次性把源视频切成 .ts 并放到这里
+                           ingest / sync 把源视频切成 .ts 并放到这里
 ```
 
 核心不绑定任何一家网盘：只要 HLS 分片能通过 HTTP(S) 地址访问，就可以接入。
@@ -40,7 +40,7 @@ VLC、Kodi、IPTV 等播放器只打开一个 `live.m3u8`；所有观众按服�
 网盘/对象存储只存原始视频，通常不能按 HLS 时间轴即时切片。要得到一个“直播频道地址”，必须有人先把视频
 切成 HLS 分片；又因为要求媒体不经过控制服务，所以分片必须提前放到播放器能直接访问的存储/CDN。
 
-`ingest` 是**一次性、可离线运行**的预处理步骤；之后播放阶段只需要静态 HTTP 访问。
+`ingest` / 自动 `sync` 负责这个一次性/增量预处理；之后播放阶段只需要静态 HTTP 访问。
 
 ## 快速开始
 
@@ -99,6 +99,9 @@ SEGMENT_MODE=direct
 
 ### 3. 生成并放置 HLS 分片
 
+> 默认 compose 还包含常驻的 `sync` 服务。只启动 `docker compose up -d` 时，它会自动完成首次处理；
+> 本节命令用于手动触发、全量重建或排查问题。
+
 **源视频在本地**：放进 `./media/`（按文件名排序），然后：
 
 ```bash
@@ -140,6 +143,9 @@ docker compose --profile tools run --rm ingest \
 docker compose up -d
 ```
 
+`channel` 和 `sync` 会同时启动。首次没有 catalog 时 channel 会返回 503，sync 处理完成后自动恢复；
+可以用 `docker compose logs -f sync` 查看同步进度。
+
 镜像：`ghcr.io/luvhx/hls-carousel:latest`（公开可拉取，支持多架构，详见下文）。
 
 想本地构建：
@@ -162,6 +168,46 @@ vlc http://<宿主机>:7811/live.m3u8
 ```bash
 ffmpeg -hide_banner -i http://<宿主机>:7811/live.m3u8 -t 10 -f null -
 ```
+
+## 自动同步（sync）
+
+compose 默认包含一个常驻的 `sync` 服务，周期性扫描源目录并做**增量同步**：
+
+```bash
+docker compose logs -f sync
+```
+
+行为：
+
+- **新视频**：下载/切片/上传，并加入 catalog；
+- **视频发生变化**：根据文件大小和修改时间判断，只重新处理变化的视频；
+- **未变化**：直接跳过，不重复下载、切片和上传；
+- **源文件被删除**：从 catalog 移除（旧分片不会自动删除）；
+- **没有变化**：不重写 catalog，channel 不会产生无意义的重载；
+- **中途失败**：catalog 保持上一次成功的内容，下一轮重试。
+
+同步间隔由 `SYNC_INTERVAL` 控制（默认 300 秒，最小 30 秒）：
+
+```dotenv
+SYNC_INTERVAL=300
+```
+
+增量状态保存在 `catalog.json.state.json`（例如 `/data/catalog.json.state.json`）。
+**如果从旧版本升级，第一次 sync 没有状态文件，会全量处理一次**；之后才进入增量。
+也可以手动执行：
+
+```bash
+docker compose --profile tools run --rm ingest --incremental
+```
+
+注意事项：
+
+- 手动 `ingest` 与 `sync` 不要同时运行，避免同时写同一批分片/catalog；
+- sync 成功替换 catalog 后，如果增删了视频，分片序号可能变化，建议让播放器重新打开频道；
+- 变更检测使用文件大小 + 修改时间，不计算内容哈希；文件内容变了但大小和修改时间都没变的情况不会被发现；
+- 删除视频只从节目单移除，不会自动删除 115/对象存储上的旧分片；
+- `OUTPUT_BACKEND=local` 时 sync 只负责写本地 `./hls`；如果还要把分片上传到 S3/CDN，仍需额外的同步/上传步骤；
+- 如果不需要自动同步，从 compose 中删除 `sync` 服务即可；`ingest` 工具仍然可以手动执行。
 
 ## 预构建镜像
 
@@ -187,7 +233,7 @@ docker buildx imagetools inspect ghcr.io/luvhx/hls-carousel:latest
 | `latest` | main 分支最新构建 |
 | `main` | main 分支构建 |
 | `sha-<短 SHA>` | 特定提交 |
-| `v2.x.y` / `2.x.y` / `2.x` | 版本标签（由 tag 构建产生，当前为 `v2.0.2` / `2.0.2` / `2.0`） |
+| `v2.x.y` / `2.x.y` / `2.x` | 版本标签（由 tag 构建产生，当前为 `v2.1.0` / `2.1.0` / `2.1`） |
 
 镜像包地址：[github.com/users/luvhx/packages/container/package/hls-carousel](https://github.com/users/luvhx/packages/container/package/hls-carousel)。
 
@@ -324,6 +370,8 @@ OPENLIST_TOKEN=...
 | `INGEST_OPENLIST_INPUT` | 无 | OpenList 源目录；设置后优先于本地输入 |
 | `HLS_TIME` | `10` | 目标分片时长（秒） |
 | `INGEST_CONCURRENCY` | `4` | 上传/写入并发（1~16） |
+| `SYNC_INTERVAL` | `300` | 自动同步间隔（秒，最少 30） |
+| `SYNC_STATE_PATH` | `<catalog>.state.json` | 增量状态文件路径；一般不需要改 |
 | `CHANNEL_NAME` | `HLS Carousel` | 频道名 |
 | `CHANNEL_EPOCH` | 首次为当前时间 | 时间轴起点（ISO 时间） |
 | `INGEST_TRANSCODE` | `false` | 强制重新编码 H.264/AAC |
@@ -382,7 +430,8 @@ OPENLIST_TOKEN=...
 
 ## 更新节目
 
-重新运行 `ingest` 会原子替换 `data/catalog.json`，channel 自动热加载。
+默认由 `sync` 自动增量更新；手动 `ingest` 会全量重建，`ingest --incremental` 则手动触发一次增量同步。
+成功后会原子替换 `data/catalog.json`，channel 自动热加载。
 
 - 相同的源文件集合和相同 `epoch` 时，时间轴连续；增删/重排视频后分片序号会变化，建议重新打开播放器。
 - `ingest` 默认沿用已有 catalog 的 `epoch`；需要重新开始就传 `--epoch`。
@@ -452,6 +501,7 @@ node src/ingest.js --help
 - 从 OpenList 读取源视频、排除输出子树；
 - local 输出 + catalog 自带 URL，不依赖 OpenList；
 - redirect 模式按 UA 换链并缓存。
+- 增量同步：未变化跳过、新增处理、删除从 catalog 移除。
 
 没有 ffmpeg 时端到端测试会跳过；可用 `FFMPEG_PATH=/path/to/ffmpeg npm test`。
 
@@ -462,7 +512,7 @@ src/index.js       channel 入口
 src/server.js      HTTP 服务、redirect 换链与缓存、URL 模板
 src/schedule.js    时间轴、live playlist 生成
 src/catalog.js     catalog 校验与热加载
-src/ingest.js      扫描/下载/ffmpeg 切片/写入 local 或 OpenList
+src/ingest.js      扫描/下载/ffmpeg 切片/写入 local 或 OpenList；--incremental 增量
 src/openlist.js    OpenList/AList API 客户端（可选集成）
 src/hls.js         ffmpeg 产物 m3u8 解析
 test/              单元测试、mock OpenList、静态文件、真实 ffmpeg 播放测试

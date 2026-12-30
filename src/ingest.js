@@ -61,6 +61,8 @@ URL（写进 catalog 的播放地址）：
   --epoch <ISO 时间>            频道时间轴起点；默认沿用已有 catalog 的 epoch，否则当前时间
   --channel-name <名称>         频道名（默认 $CHANNEL_NAME 或已有名称）
   --concurrency <1-16>          分片上传/写入并发（默认 $INGEST_CONCURRENCY 或 4）
+  --incremental                 对比状态文件，只处理新增/修改的视频（删除源文件会从节目单移除）
+  --state <文件>                增量状态文件（默认 <catalog>.state.json 或 $SYNC_STATE_PATH）
   --transcode                   强制重新编码为 H.264/AAC（版本兼容性最好，但慢）
   --fallback-transcode          直接复制失败时自动改用重新编码
   -h, --help                    显示帮助
@@ -85,6 +87,8 @@ function parseCli() {
         epoch: { type: 'string' },
         'channel-name': { type: 'string' },
         concurrency: { type: 'string' },
+        incremental: { type: 'boolean', default: false },
+        state: { type: 'string' },
         transcode: { type: 'boolean', default: false },
         'fallback-transcode': { type: 'boolean', default: false },
         help: { type: 'boolean', short: 'h', default: false },
@@ -135,6 +139,8 @@ async function collectLocalVideos(inputPath) {
       absolutePath: absoluteInput,
       title: baseName(absoluteInput),
       key: baseName(absoluteInput),
+      size: inputStat.size,
+      modified: String(inputStat.mtimeMs),
     }];
   }
   if (!inputStat.isDirectory()) {
@@ -151,11 +157,14 @@ async function collectLocalVideos(inputPath) {
       if (entry.isDirectory()) {
         await walk(fullPath);
       } else if (entry.isFile() && isVideoFile(entry.name)) {
+        const fileStat = await stat(fullPath);
         videos.push({
           kind: 'local',
           absolutePath: fullPath,
           title: entry.name,
           key: path.relative(absoluteInput, fullPath).split(path.sep).join('/'),
+          size: fileStat.size,
+          modified: String(fileStat.mtimeMs),
         });
       }
     }
@@ -179,6 +188,8 @@ async function collectOpenListVideos(client, openlistPath, { excludePath } = {})
         remotePath: file.path,
         title: file.title,
         key: file.path,
+        size: file.size ?? null,
+        modified: String(file.modified ?? ''),
       }));
   }
   if (!info?.name) {
@@ -192,6 +203,8 @@ async function collectOpenListVideos(client, openlistPath, { excludePath } = {})
     remotePath: normalized,
     title: info.name,
     key: normalized,
+    size: info.size ?? null,
+    modified: String(info.modified ?? ''),
   }];
 }
 
@@ -326,6 +339,35 @@ async function loadExistingCatalog(filePath) {
   return null;
 }
 
+async function loadExistingState(filePath) {
+  try {
+    const raw = await readJson(filePath);
+    if (raw && typeof raw === 'object' && Array.isArray(raw.videos)) return raw;
+  } catch {
+    // Missing/invalid state: the next run will process every video.
+  }
+  return null;
+}
+
+function stateMatches(state, expected) {
+  if (!state || state.version !== 1 || !Array.isArray(state.videos)) return false;
+  return state.input?.kind === expected.inputKind
+    && state.input?.root === expected.inputRoot
+    && state.output?.backend === expected.outputBackend
+    && state.output?.dest === expected.dest
+    && (expected.outputBackend !== 'local' || state.output?.outputDir === expected.outputDir)
+    && Number(state.settings?.hlsTime) === expected.hlsTime
+    && Boolean(state.settings?.transcode) === expected.transcode
+    && Boolean(state.settings?.fallbackTranscode) === expected.fallbackTranscode;
+}
+
+function catalogContentEqual(existing, next) {
+  if (!existing) return false;
+  return existing.channelName === next.channelName
+    && existing.epoch === next.epoch
+    && JSON.stringify(existing.segments) === JSON.stringify(next.segments);
+}
+
 function assertSafeDest(dest) {
   const parts = normalizeOpenListPath(dest).split('/').filter(Boolean);
   if (parts.length === 0) {
@@ -385,7 +427,38 @@ async function main() {
     throw new Error('URL 模板必须包含 {path} 占位符');
   }
 
+  const incremental = Boolean(values.incremental) || parseBoolean(env.INGEST_INCREMENTAL, false);
+  const transcode = Boolean(values.transcode) || parseBoolean(env.INGEST_TRANSCODE, false);
+  const fallbackTranscode = Boolean(values['fallback-transcode'])
+    || parseBoolean(env.INGEST_FALLBACK_TRANSCODE, false);
+  const inputKind = openlistInput ? 'openlist' : 'local';
+  const inputRoot = inputKind === 'openlist'
+    ? normalizeOpenListPath(openlistInput)
+    : path.resolve(inputPath);
+  const statePath = path.resolve(
+    values.state ?? env.SYNC_STATE_PATH ?? `${catalogPath}.state.json`,
+  );
+
   const existingCatalog = await loadExistingCatalog(catalogPath);
+  let syncState = null;
+  if (incremental) {
+    const previousState = await loadExistingState(statePath);
+    if (previousState && stateMatches(previousState, {
+      inputKind,
+      inputRoot,
+      outputBackend,
+      dest,
+      outputDir,
+      hlsTime,
+      transcode,
+      fallbackTranscode,
+    })) {
+      syncState = previousState;
+      logger.info(`增量同步：状态文件 ${statePath}`);
+    } else if (previousState) {
+      logger.info('状态文件与当前输入/输出/编码配置不一致，执行全量处理');
+    }
+  }
 
   let epoch = values.epoch ?? env.CHANNEL_EPOCH ?? existingCatalog?.epoch ?? '';
   if (!epoch) epoch = new Date().toISOString();
@@ -455,17 +528,70 @@ async function main() {
     await client.ensureDir(dest);
   }
 
+  const stateByKey = new Map((syncState?.videos ?? []).map((item) => [item.key, item]));
+  const currentKeys = new Set(videos.map((video) => video.key));
+  const removedCount = syncState
+    ? syncState.videos.filter((item) => !currentKeys.has(item.key)).length
+    : 0;
   const catalogSegments = [];
+  const nextVideos = [];
   let processed = 0;
+  let skipped = 0;
+  let index = 0;
 
   for (const video of videos) {
-    processed += 1;
+    index += 1;
     const title = titleFromPath(video.title);
     const videoId = `${slugify(title, 'video', 28)}-${shortHash(video.key, 8)}`;
+    const existingVideo = incremental ? stateByKey.get(video.key) : null;
+    const unchanged = Boolean(
+      existingVideo
+      && existingVideo.videoId === videoId
+      && existingVideo.title === title
+      && existingVideo.size === video.size
+      && String(existingVideo.modified ?? '') === String(video.modified ?? '')
+      && Array.isArray(existingVideo.segments)
+      && existingVideo.segments.length > 0,
+    );
+
+    if (unchanged) {
+      const nextSegments = existingVideo.segments.map((segment) => {
+        const url = urlTemplate && segment.path
+          ? applySegmentUrlTemplate(urlTemplate, segment.path)
+          : segment.url;
+        return {
+          path: segment.path,
+          duration: segment.duration,
+          ...(url ? { url } : {}),
+        };
+      });
+      for (const segment of nextSegments) {
+        catalogSegments.push({
+          path: segment.path,
+          ...(segment.url ? { url: segment.url } : {}),
+          duration: segment.duration,
+          video: videoId,
+          title,
+        });
+      }
+      nextVideos.push({
+        key: video.key,
+        kind: video.kind,
+        title,
+        size: video.size ?? null,
+        modified: String(video.modified ?? ''),
+        videoId,
+        segments: nextSegments,
+      });
+      skipped += 1;
+      continue;
+    }
+
+    processed += 1;
     const videoDest = joinOpenListPath(dest, videoId);
     const tempDir = await mkdtemp(path.join(os.tmpdir(), 'olhls-'));
     const outDir = path.join(tempDir, 'hls');
-    logger.info(`[${processed}/${videos.length}] ${title} -> ${videoId}`);
+    logger.info(`[${index}/${videos.length}] ${title} -> ${videoId}`);
 
     try {
       let sourcePath;
@@ -483,9 +609,8 @@ async function main() {
         sourcePath,
         outDir,
         hlsTime,
-        transcode: Boolean(values.transcode) || parseBoolean(env.INGEST_TRANSCODE, false),
-        fallbackTranscode: Boolean(values['fallback-transcode'])
-          || parseBoolean(env.INGEST_FALLBACK_TRANSCODE, false),
+        transcode,
+        fallbackTranscode,
       });
       const totalSegmentSeconds = segments.reduce((sum, segment) => sum + segment.duration, 0);
       const longestSegment = Math.max(...segments.map((segment) => segment.duration));
@@ -517,21 +642,49 @@ async function main() {
         }
       });
 
-      for (const segment of segments) {
+      const nextSegments = segments.map((segment) => {
         const logicalPath = joinOpenListPath(videoDest, segment.fileName);
-        catalogSegments.push({
+        const url = urlTemplate ? applySegmentUrlTemplate(urlTemplate, logicalPath) : null;
+        return {
           path: logicalPath,
-          ...(urlTemplate ? { url: applySegmentUrlTemplate(urlTemplate, logicalPath) } : {}),
+          duration: segment.duration,
+          ...(url ? { url } : {}),
+        };
+      });
+      for (const segment of nextSegments) {
+        catalogSegments.push({
+          path: segment.path,
+          ...(segment.url ? { url: segment.url } : {}),
           duration: segment.duration,
           video: videoId,
           title,
         });
       }
+      nextVideos.push({
+        key: video.key,
+        kind: video.kind,
+        title,
+        size: video.size ?? null,
+        modified: String(video.modified ?? ''),
+        videoId,
+        segments: nextSegments,
+      });
     } finally {
       await rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 
+  const nextState = {
+    version: 1,
+    input: { kind: inputKind, root: inputRoot },
+    output: {
+      backend: outputBackend,
+      dest,
+      outputDir: outputBackend === 'local' ? outputDir : null,
+    },
+    settings: { hlsTime, transcode, fallbackTranscode },
+    videos: nextVideos,
+  };
   const catalog = {
     version: 1,
     channelName,
@@ -539,14 +692,25 @@ async function main() {
     epoch,
     segments: catalogSegments,
   };
-  // Validate before replacing a working catalog.
-  parseCatalog(catalog);
-  await writeJsonAtomic(catalogPath, catalog);
+  const catalogChanged = !catalogContentEqual(existingCatalog, catalog);
+  const stateChanged = !syncState || JSON.stringify(syncState) !== JSON.stringify(nextState);
+
+  if (catalogChanged) {
+    parseCatalog(catalog);
+    await writeJsonAtomic(catalogPath, catalog);
+  }
+  if (stateChanged) {
+    await writeJsonAtomic(statePath, nextState);
+  }
 
   const totalSeconds = catalogSegments.reduce((sum, segment) => sum + segment.duration, 0);
+  if (!catalogChanged && !stateChanged) {
+    logger.info(`没有变化：${videos.length} 个视频，${catalogSegments.length} 个分片`);
+    return;
+  }
   logger.info(
-    `完成：${videos.length} 个视频，${catalogSegments.length} 个分片，`
-    + `${totalSeconds.toFixed(1)} 秒一轮 -> ${catalogPath}`,
+    `完成：${videos.length} 个视频（处理 ${processed}，跳过 ${skipped}，移除 ${removedCount}），`
+    + `${catalogSegments.length} 个分片，${totalSeconds.toFixed(1)} 秒一轮 -> ${catalogPath}`,
   );
 }
 

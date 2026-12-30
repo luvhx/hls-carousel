@@ -405,7 +405,12 @@ export class OpenListClient {
         if (item.is_dir) {
           await walk(child);
         } else if (isVideoFile(item.name)) {
-          videoFiles.push({ path: child, title: item.name, size: item.size ?? null });
+          videoFiles.push({
+            path: child,
+            title: item.name,
+            size: item.size ?? null,
+            modified: item.modified ?? null,
+          });
         }
       }
     };

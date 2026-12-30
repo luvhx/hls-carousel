@@ -67,3 +67,35 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+  # 自动同步：定时增量扫描源目录，新增/修改的视频自动切片并更新 catalog。
+  # 默认随 `docker compose up -d` 启动；不需要可删除本服务。
+  sync:
+    image: ${IMAGE:-ghcr.io/luvhx/hls-carousel:latest}
+    init: true
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+      CATALOG_PATH: "/data/catalog.json"
+    volumes:
+      - ./data:/data
+      - ./media:/media:ro
+      - ./hls:/hls
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        while true; do
+          node src/ingest.js --incremental
+          interval="$${SYNC_INTERVAL:-300}"
+          case "$$interval" in
+            ''|*[!0-9]*) interval=300 ;;
+          esac
+          [ "$$interval" -ge 30 ] 2>/dev/null || interval=300
+          sleep "$$interval"
+        done
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
