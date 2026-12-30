@@ -57,6 +57,8 @@ services:
       - ./hls:/hls
     entrypoint: ["node", "src/sync.js"]
     command: ["--once"]
+    healthcheck:
+      disable: true
     restart: "no"
     logging:
       driver: json-file
@@ -79,6 +81,8 @@ services:
       - ./hls:/hls
     entrypoint: ["node", "src/sync.js"]
     command: []
+    healthcheck:
+      disable: true
     logging:
       driver: json-file
       options:

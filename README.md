@@ -357,11 +357,11 @@ docker buildx imagetools inspect ghcr.io/luvhx/hls-carousel:latest
 | `latest` | main 分支最新构建 |
 | `main` | main 分支构建 |
 | `sha-<短 SHA>` | 特定提交 |
-| `v3.x.y` / `3.x.y` / `3.x` | 版本标签（由 tag 构建产生，当前为 `v3.0.1` / `3.0.1` / `3.0`） |
+| `v3.x.y` / `3.x.y` / `3.x` | 版本标签（由 tag 构建产生，当前为 `v3.0.2` / `3.0.2` / `3.0`） |
 
 镜像包地址：[github.com/users/luvhx/packages/container/package/hls-carousel](https://github.com/users/luvhx/packages/container/package/hls-carousel)。
 
-`docker-compose.yml` 默认使用 `latest`；想固定版本可设置 `IMAGE=ghcr.io/luvhx/hls-carousel:3.0.1`。
+`docker-compose.yml` 默认使用 `latest`；想固定版本可设置 `IMAGE=ghcr.io/luvhx/hls-carousel:3.0.2`。
 
 ## 三种典型接法
 
