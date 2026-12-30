@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
-export const VERSION = '2.1.0';
+export const VERSION = '2.2.0';
 
 const VIDEO_EXTENSIONS = new Set([
   '.3gp',

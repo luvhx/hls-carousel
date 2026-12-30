@@ -82,18 +82,8 @@ services:
       - ./data:/data
       - ./media:/media:ro
       - ./hls:/hls
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        while true; do
-          node src/ingest.js --incremental
-          interval="$${SYNC_INTERVAL:-300}"
-          case "$$interval" in
-            ''|*[!0-9]*) interval=300 ;;
-          esac
-          [ "$$interval" -ge 30 ] 2>/dev/null || interval=300
-          sleep "$$interval"
-        done
+    entrypoint: ["node", "src/sync.js"]
+    command: []
     logging:
       driver: json-file
       options:

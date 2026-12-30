@@ -1,4 +1,9 @@
 import { loadConfig, ConfigError } from './config.js';
+import {
+  ChannelConfigError,
+  channelRuntimeConfig,
+  loadChannelsConfig,
+} from './channels.js';
 import { CatalogStore } from './catalog.js';
 import { OpenListClient } from './openlist.js';
 import { LinkResolver, createServer } from './server.js';
@@ -18,19 +23,25 @@ async function main() {
     throw error;
   }
 
-  let resolver = null;
+  let channelsConfig = null;
+  try {
+    channelsConfig = await loadChannelsConfig();
+  } catch (error) {
+    if (error instanceof ChannelConfigError) {
+      logger.error(`channel configuration error: ${error.message}`);
+      process.exit(1);
+    }
+    throw error;
+  }
+
+  let client = null;
   if (config.mode === 'redirect') {
-    const client = new OpenListClient({
+    client = new OpenListClient({
       baseUrl: config.openlistUrl,
       token: config.openlistToken,
       username: config.openlistUsername,
       password: config.openlistPassword,
       userAgent: config.openlistUserAgent,
-      logger,
-    });
-    resolver = new LinkResolver({
-      client,
-      ttlMs: config.linkTtlMs,
       logger,
     });
     logger.info(`segment links: redirect mode via ${config.openlistUrl} (cache ${Math.round(config.linkTtlMs / 1000)}s)`);
@@ -42,20 +53,73 @@ async function main() {
     );
   }
 
-  const catalogStore = new CatalogStore(config.catalogPath, {
-    logger,
-    onReload: () => resolver?.clear(),
-  });
+  let resolver = null;
+  let catalogStore = null;
+  let channelContexts = null;
 
-  // Load eagerly so a bad catalog shows up in the logs, but do not prevent the
-  // HTTP server from starting: the ingest container may populate it later.
-  try {
-    await catalogStore.get();
-  } catch (error) {
-    logger.warn(error.message);
+  if (channelsConfig) {
+    channelContexts = channelsConfig.channels.map((channel) => {
+      const channelConfig = channelRuntimeConfig(config, channel);
+      const channelResolver = config.mode === 'redirect'
+        ? new LinkResolver({
+          client,
+          ttlMs: config.linkTtlMs,
+          logger,
+        })
+        : null;
+      const store = new CatalogStore(channelConfig.catalogPath, {
+        logger,
+        onReload: () => channelResolver?.clear(),
+      });
+      return {
+        id: channel.id,
+        name: channel.name,
+        config: channelConfig,
+        catalogStore: store,
+        resolver: channelResolver,
+      };
+    });
+    for (const context of channelContexts) {
+      try {
+        await context.catalogStore.get();
+      } catch (error) {
+        logger.warn(`[${context.id}] ${error.message}`);
+      }
+    }
+    logger.info(
+      `multi-channel mode: ${channelContexts.length} channels `
+      + `(${channelContexts.map((context) => context.id).join(', ')})`,
+    );
+  } else {
+    resolver = config.mode === 'redirect'
+      ? new LinkResolver({
+        client,
+        ttlMs: config.linkTtlMs,
+        logger,
+      })
+      : null;
+    catalogStore = new CatalogStore(config.catalogPath, {
+      logger,
+      onReload: () => resolver?.clear(),
+    });
+
+    // Load eagerly so a bad catalog shows up in the logs, but do not prevent the
+    // HTTP server from starting: the ingest container may populate it later.
+    try {
+      await catalogStore.get();
+    } catch (error) {
+      logger.warn(error.message);
+    }
   }
 
-  const server = createServer({ config, catalogStore, resolver, logger });
+  const server = createServer({
+    config,
+    catalogStore,
+    resolver,
+    channels: channelContexts,
+    defaultChannel: channelsConfig?.defaultChannel ?? null,
+    logger,
+  });
   server.on('error', (error) => {
     logger.error(`HTTP server error: ${error.message}`);
     process.exit(1);
@@ -65,7 +129,14 @@ async function main() {
     const address = server.address();
     const port = typeof address === 'object' && address ? address.port : config.port;
     logger.info(`hls-carousel v${VERSION} listening on :${port}`);
-    logger.info(`playlist: http://<host>:${port}/live.m3u8`);
+    if (channelContexts) {
+      logger.info(`channel list: http://<host>:${port}/`);
+      for (const context of channelContexts) {
+        logger.info(`playlist [${context.id}]: http://<host>:${port}/${context.id}/live.m3u8`);
+      }
+    } else {
+      logger.info(`playlist: http://<host>:${port}/live.m3u8`);
+    }
     if (config.mode === 'direct') {
       logger.info('segment URLs come from catalog/url template; media bytes stay off this service');
     }

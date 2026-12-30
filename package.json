@@ -1,8 +1,8 @@
 {
   "name": "hls-carousel",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "private": true,
-  "description": "通用 HLS 伪直播轮播：任意直链存储上的视频，VLC/IPTV 单地址轮播，媒体流量不经过服务端",
+  "description": "通用 HLS 伪直播轮播：任意直链存储上的视频，VLC/IPTV 单地址或多频道轮播，媒体流量不经过服务端",
   "type": "module",
   "engines": {
     "node": ">=20"
@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node src/index.js",
     "ingest": "node src/ingest.js",
+    "sync": "node src/sync.js",
     "test": "node --test test/*.test.js",
     "test:e2e": "node test/e2e.test.js"
   },

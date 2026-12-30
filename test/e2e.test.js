@@ -7,6 +7,7 @@ import {
   rm,
   stat,
   unlink,
+  writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -486,4 +487,75 @@ test('incremental sync processes only added/changed videos and drops removed one
   const afterRemove = JSON.parse(await readFile(catalogPath, 'utf8'));
   assert.equal(new Set(afterRemove.segments.map((segment) => segment.video)).size, 2);
   assert.equal(afterRemove.segments.some((segment) => segment.video === firstVideo), false);
+});
+
+test('sync.js processes multiple configured channels in one run', {
+  timeout: 180_000,
+}, async (t) => {
+  if (!ffmpegAvailable()) {
+    t.skip('ffmpeg is not available; set FFMPEG_PATH or install ffmpeg');
+    return;
+  }
+
+  const workDir = await mkdtemp(path.join(os.tmpdir(), 'hls-carousel-multi-sync-'));
+  const mediaOne = path.join(workDir, 'media-one');
+  const mediaTwo = path.join(workDir, 'media-two');
+  const catalogOne = path.join(workDir, 'catalogs', 'one.json');
+  const catalogTwo = path.join(workDir, 'catalogs', 'two.json');
+  const channelsFile = path.join(workDir, 'channels.json');
+  await mkdir(mediaOne, { recursive: true });
+  await mkdir(mediaTwo, { recursive: true });
+  generateTestVideo(path.join(mediaOne, 'episode-1.mp4'), 330);
+  generateTestVideo(path.join(mediaTwo, 'film-1.mp4'), 770);
+  await writeFile(channelsFile, JSON.stringify({
+    channels: [
+      {
+        id: 'one',
+        name: 'Channel One',
+        source: { type: 'local', path: mediaOne },
+        dest: '/one',
+        catalog: catalogOne,
+        hlsTime: 2,
+        concurrency: 2,
+      },
+      {
+        id: 'two',
+        name: 'Channel Two',
+        source: { type: 'local', path: mediaTwo },
+        dest: '/two',
+        catalog: catalogTwo,
+        hlsTime: 2,
+        concurrency: 2,
+      },
+    ],
+  }));
+
+  t.after(() => rm(workDir, { recursive: true, force: true }));
+  const result = await runCommand(process.execPath, [
+    path.join(ROOT, 'src/sync.js'),
+    '--once',
+  ], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      CHANNELS_FILE: channelsFile,
+      OUTPUT_BACKEND: 'local',
+      OUTPUT_DIR: path.join(workDir, 'hls'),
+      SEGMENT_PUBLIC_BASE: 'https://cdn.example.com/',
+      INGEST_INPUT: '',
+      INGEST_OPENLIST_INPUT: '',
+      FFMPEG_PATH: FFMPEG,
+    },
+    timeout: 120_000,
+  });
+  assert.equal(result.status, 0, `multi-channel sync failed\n${result.stdout}\n${result.stderr}`);
+
+  const one = JSON.parse(await readFile(catalogOne, 'utf8'));
+  const two = JSON.parse(await readFile(catalogTwo, 'utf8'));
+  assert.equal(one.channelName, 'Channel One');
+  assert.equal(two.channelName, 'Channel Two');
+  assert.equal(one.segments.some((segment) => segment.path.startsWith('/one/')), true);
+  assert.equal(two.segments.some((segment) => segment.path.startsWith('/two/')), true);
+  assert.equal(one.segments[0].url.startsWith('https://cdn.example.com/one/'), true);
+  assert.equal(two.segments[0].url.startsWith('https://cdn.example.com/two/'), true);
 });
