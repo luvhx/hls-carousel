@@ -529,6 +529,19 @@ async function main() {
   }
 
   const stateByKey = new Map((syncState?.videos ?? []).map((item) => [item.key, item]));
+  const baseState = {
+    version: 1,
+    input: { kind: inputKind, root: inputRoot },
+    output: {
+      backend: outputBackend,
+      dest,
+      outputDir: outputBackend === 'local' ? outputDir : null,
+    },
+    settings: { hlsTime, transcode, fallbackTranscode },
+  };
+  const checkpointVideos = new Map(
+    (syncState?.videos ?? []).map((item) => [item.key, item]),
+  );
   const currentKeys = new Set(videos.map((video) => video.key));
   const removedCount = syncState
     ? syncState.videos.filter((item) => !currentKeys.has(item.key)).length
@@ -669,20 +682,19 @@ async function main() {
         videoId,
         segments: nextSegments,
       });
+      checkpointVideos.set(video.key, nextVideos[nextVideos.length - 1]);
+      await writeJsonAtomic(statePath, {
+        ...baseState,
+        videos: [...checkpointVideos.values()],
+      });
+      logger.info(`  断点已保存：${index}/${videos.length}，已处理 ${processed} 个视频`);
     } finally {
       await rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 
   const nextState = {
-    version: 1,
-    input: { kind: inputKind, root: inputRoot },
-    output: {
-      backend: outputBackend,
-      dest,
-      outputDir: outputBackend === 'local' ? outputDir : null,
-    },
-    settings: { hlsTime, transcode, fallbackTranscode },
+    ...baseState,
     videos: nextVideos,
   };
   const catalog = {

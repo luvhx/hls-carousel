@@ -17,6 +17,11 @@ import { CatalogStore } from '../src/catalog.js';
 import { loadConfig } from '../src/config.js';
 import { OpenListClient } from '../src/openlist.js';
 import { LinkResolver, createServer } from '../src/server.js';
+import {
+  shortHash,
+  slugify,
+  titleFromPath,
+} from '../src/util.js';
 import { startMockOpenList } from './helpers/mock-openlist.js';
 import { startStaticServer } from './helpers/static-server.js';
 
@@ -487,6 +492,83 @@ test('incremental sync processes only added/changed videos and drops removed one
   const afterRemove = JSON.parse(await readFile(catalogPath, 'utf8'));
   assert.equal(new Set(afterRemove.segments.map((segment) => segment.video)).size, 2);
   assert.equal(afterRemove.segments.some((segment) => segment.video === firstVideo), false);
+});
+
+test('incremental ingest saves a per-video checkpoint and resumes after a failure', {
+  timeout: 180_000,
+}, async (t) => {
+  if (!ffmpegAvailable()) {
+    t.skip('ffmpeg is not available; set FFMPEG_PATH or install ffmpeg');
+    return;
+  }
+
+  const workDir = await mkdtemp(path.join(os.tmpdir(), 'hls-carousel-checkpoint-'));
+  const mediaDir = path.join(workDir, 'media');
+  const catalogPath = path.join(workDir, 'catalog.json');
+  const statePath = `${catalogPath}.state.json`;
+  await mkdir(mediaDir, { recursive: true });
+  generateTestVideo(path.join(mediaDir, 'first.mp4'), 330);
+  generateTestVideo(path.join(mediaDir, 'second.mp4'), 550);
+
+  const secondId = `${slugify(titleFromPath('second.mp4'), 'video', 28)}-${shortHash('second.mp4', 8)}`;
+  let failSecond = true;
+  const mock = await startMockOpenList({
+    token: 'checkpoint-token',
+    onUpload: ({ filePath }) => {
+      if (failSecond && filePath.startsWith(`/hls/checkpoint/${secondId}/`)) {
+        return { code: 403, message: 'simulated upload failure' };
+      }
+      return null;
+    },
+  });
+  t.after(async () => {
+    await mock.close();
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  const runIngest = (extra = []) => runCommand(process.execPath, [
+    path.join(ROOT, 'src/ingest.js'),
+    '--input', mediaDir,
+    '--dest', '/hls/checkpoint',
+    '--catalog', catalogPath,
+    '--hls-time', '2',
+    '--concurrency', '1',
+    ...extra,
+  ], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      OPENLIST_URL: mock.url,
+      OPENLIST_TOKEN: mock.token,
+      OPENLIST_USERNAME: '',
+      OPENLIST_PASSWORD: '',
+      OPENLIST_PUBLIC_BASE: '',
+      SEGMENT_PUBLIC_BASE: `${mock.url}/d`,
+      OUTPUT_BACKEND: 'openlist',
+      FFMPEG_PATH: FFMPEG,
+    },
+    timeout: 120_000,
+  });
+
+  const failed = await runIngest(['--incremental']);
+  assert.notEqual(failed.status, 0);
+  const checkpoint = JSON.parse(await readFile(statePath, 'utf8'));
+  assert.deepEqual(checkpoint.videos.map((video) => video.key), ['first.mp4']);
+  await assert.rejects(readFile(catalogPath));
+  const uploadsAfterFailure = mock.stats.uploads;
+
+  failSecond = false;
+  const resumed = await runIngest(['--incremental']);
+  assert.equal(resumed.status, 0, `resume failed\n${resumed.stdout}\n${resumed.stderr}`);
+  const catalog = JSON.parse(await readFile(catalogPath, 'utf8'));
+  assert.equal(new Set(catalog.segments.map((segment) => segment.video)).size, 2);
+  const secondSegments = catalog.segments.filter((segment) => segment.title === 'second').length;
+  assert.equal(secondSegments > 0, true);
+  assert.equal(
+    mock.stats.uploads - uploadsAfterFailure,
+    secondSegments,
+    'the first video must not be uploaded again after resume',
+  );
 });
 
 test('sync.js processes multiple configured channels in one run', {

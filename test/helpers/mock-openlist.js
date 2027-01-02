@@ -39,7 +39,7 @@ function parseRange(header, size) {
  * It implements the subset of the API used by the ingest tool and channel:
  * login, list/get/mkdir/put, /d/ 302 redirects and a Range-capable blob store.
  */
-export async function startMockOpenList({ token = 'test-token' } = {}) {
+export async function startMockOpenList({ token = 'test-token', onUpload } = {}) {
   const files = new Map();
   const dirs = new Set(['/']);
   const stats = { uploads: 0, gets: 0, dRequests: 0, listRequests: 0 };
@@ -169,6 +169,17 @@ export async function startMockOpenList({ token = 'test-token' } = {}) {
           }
           const filePath = normalizeOpenListPath(decodeURIComponent(String(headerPath)));
           const body = await readBody(req);
+          if (onUpload) {
+            const failure = await onUpload({ filePath, body, stats });
+            if (failure) {
+              sendJson(res, 200, {
+                code: failure.code ?? 500,
+                message: failure.message ?? 'simulated upload failure',
+                data: null,
+              });
+              return;
+            }
+          }
           files.set(filePath, body);
           ensureDirChain(path.posix.dirname(filePath));
           stats.uploads += 1;

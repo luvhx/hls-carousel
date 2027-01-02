@@ -179,7 +179,8 @@ docker compose logs -f sync
 - **未变化**：直接跳过，不重复下载、切片和上传；
 - **源文件被删除**：从 catalog 移除（旧分片不会自动删除）；
 - **没有变化**：不重写 catalog，channel 不会产生无意义的重载；
-- **中途失败**：catalog 保持上一次成功的内容，下一轮重试。
+- **中途失败**：catalog 保持上一次成功的内容；每处理完一个视频就保存增量状态，
+  中断后重启会跳过已完成的视频，只重做未完成/发生变化的视频。
 
 同步间隔由 `SYNC_INTERVAL` 控制（默认 300 秒，最小 30 秒）：
 
@@ -190,7 +191,9 @@ SYNC_INTERVAL=300
 如果某一轮有频道失败，会在 `SYNC_RETRY_INTERVAL` 后重试（默认 300 秒，最小 30 秒），
 而不是等完整个 `SYNC_INTERVAL`；成功一轮后恢复使用 `SYNC_INTERVAL`。
 
-增量状态保存在 `catalog.json.state.json`；每个频道各自一份。
+增量状态保存在 `catalog.json.state.json`；每个频道各自一份。`sync` 每处理完一个视频就写一次
+状态文件（原子写入）；**catalog 仍然只在整轮全部成功后替换**，所以首次同步中断时 channel 仍是 503，
+已有 catalog 时则继续使用旧 catalog。
 **如果从旧版本升级，第一次 sync 没有状态文件，会全量处理一次**；之后才进入增量。
 也可以手动执行：
 
@@ -357,11 +360,11 @@ docker buildx imagetools inspect ghcr.io/luvhx/hls-carousel:latest
 | `latest` | main 分支最新构建 |
 | `main` | main 分支构建 |
 | `sha-<短 SHA>` | 特定提交 |
-| `v3.x.y` / `3.x.y` / `3.x` | 版本标签（由 tag 构建产生，当前为 `v3.0.2` / `3.0.2` / `3.0`） |
+| `v3.x.y` / `3.x.y` / `3.x` | 版本标签（由 tag 构建产生，当前为 `v3.1.0` / `3.1.0` / `3.1`） |
 
 镜像包地址：[github.com/users/luvhx/packages/container/package/hls-carousel](https://github.com/users/luvhx/packages/container/package/hls-carousel)。
 
-`docker-compose.yml` 默认使用 `latest`；想固定版本可设置 `IMAGE=ghcr.io/luvhx/hls-carousel:3.0.2`。
+`docker-compose.yml` 默认使用 `latest`；想固定版本可设置 `IMAGE=ghcr.io/luvhx/hls-carousel:3.1.0`。
 
 ## 三种典型接法
 
@@ -593,6 +596,7 @@ channel 自动热加载。每个频道默认是 `data/channels/<id>/catalog.json
 - 不提供一次性登录/Token 管理；使用私有平台时请确保分片 URL 长期有效，或使用本服务的 redirect/自定义换链。
 - 所有频道共享全局 `SEGMENT_MODE`、OpenList 连接和 `OUTPUT_BACKEND`；暂不支持每个频道使用不同 OpenList 账号或不同取链模式。
 - 修改 `channels.json` 后需要重启 `channel` 和 `sync`；catalog 文件本身仍会自动热加载。
+- catalog 只在整轮全部成功后替换；首次同步大目录时 channel 会保持 503，直到该频道处理完（进度会按视频保存）。
 
 ## 接口
 
@@ -650,6 +654,7 @@ node src/sync.js --help
 - local 输出 + catalog 自带 URL，不依赖 OpenList；
 - redirect 模式按 UA 换链并缓存。
 - 增量同步：未变化跳过、新增处理、删除从 catalog 移除。
+- 增量断点：处理完一个视频保存状态，失败后重启跳过已完成视频。
 - 频道：一个 HTTP 服务按 `/<channel>/` 路由多个 catalog，`sync` 一次处理多个频道。
 
 没有 ffmpeg 时端到端测试会跳过；可用 `FFMPEG_PATH=/path/to/ffmpeg npm test`。
@@ -662,7 +667,7 @@ src/server.js      HTTP 服务、redirect 换链与缓存、URL 模板
 src/channels.js    频道配置读取与校验
 src/schedule.js    时间轴、live playlist 生成
 src/catalog.js     catalog 校验与热加载
-src/ingest.js      扫描/下载/ffmpeg 切片/写入 local 或 OpenList；--incremental 增量
+src/ingest.js      扫描/下载/ffmpeg 切片/写入 local 或 OpenList；增量+按视频断点
 src/sync.js        频道常驻增量同步入口
 src/openlist.js    OpenList/AList API 客户端（可选集成）
 src/hls.js         ffmpeg 产物 m3u8 解析
